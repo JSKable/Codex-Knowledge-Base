@@ -85,6 +85,10 @@ jobs:
   android:
     name: Android
     runs-on: ubuntu-latest
+    env:
+      # Release signing key, stored as repository secrets. Without them the APK/AAB stay unsigned.
+      HAS_SIGNING_KEY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+      BUILD_TOOLS: "35.0.0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -92,7 +96,7 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools"
-      - run: sdkmanager "ndk;27.0.12077973"
+      - run: sdkmanager "ndk;27.0.12077973" "build-tools;${BUILD_TOOLS}"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown,aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
@@ -108,19 +112,48 @@ jobs:
         run: |
           cargo tauri android init
           cargo tauri android build --apk --aab
+      - name: Sign APK/AAB
+        if: env.HAS_SIGNING_KEY == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          KS="$RUNNER_TEMP/release.p12"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS"
+          mkdir -p android-out
+          while IFS= read -r -d '' apk; do
+            name=$(basename "$apk" .apk); name=${name%-unsigned}
+            "$BT/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/$name-aligned.apk"
+            "$BT/apksigner" sign --ks "$KS" --ks-type PKCS12 --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" --out "android-out/$name.apk" "$RUNNER_TEMP/$name-aligned.apk"
+            "$BT/apksigner" verify --print-certs "android-out/$name.apk"
+          done < <(find crates/codex-desktop/gen/android/app/build/outputs -name '*.apk' -print0)
+          while IFS= read -r -d '' aab; do
+            cp "$aab" android-out/
+            jarsigner -keystore "$KS" -storetype PKCS12 -storepass:env ANDROID_KEYSTORE_PASSWORD \
+              -sigalg SHA256withRSA -digestalg SHA-256 "android-out/$(basename "$aab")" "$ANDROID_KEY_ALIAS"
+            jarsigner -verify "android-out/$(basename "$aab")"
+          done < <(find crates/codex-desktop/gen/android/app/build/outputs -name '*.aab' -print0)
+          rm -f "$KS"
+      - name: Collect unsigned APK/AAB
+        if: env.HAS_SIGNING_KEY != 'true'
+        run: |
+          mkdir -p android-out
+          find crates/codex-desktop/gen/android/app/build/outputs \( -name '*.apk' -o -name '*.aab' \) -exec cp {} android-out/ \;
       - name: Attach to the release
         if: env.TAG != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p out
-          find crates/codex-desktop/gen/android/app/build/outputs \( -name '*.apk' -o -name '*.aab' \) -exec cp {} out/ \;
-          for f in out/*; do mv "$f" "out/Codex_${TAG#[vV]}_android_$(basename "$f")"; done
-          gh release upload "$TAG" out/* --clobber
+          for f in android-out/*; do mv "$f" "android-out/Codex_${TAG#[vV]}_android_$(basename "$f")"; done
+          gh release upload "$TAG" android-out/* --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: codex-android
-          path: crates/codex-desktop/gen/android/app/build/outputs/**
+          path: android-out/**
 
   ios:
     name: iOS (simulator build)

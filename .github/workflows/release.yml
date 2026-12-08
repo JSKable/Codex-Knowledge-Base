@@ -1,11 +1,23 @@
 name: Release
 
 # Builds the server image, desktop installers and mobile packages.
-# Run manually, or push a tag like v0.1.0 to publish a draft GitHub release.
+# - Publishing a GitHub release (or pushing a v* tag) builds everything and attaches it to that release.
+# - Running it manually with the tag of an existing release attaches the builds to that release.
+# - Running it manually without a tag only builds; files appear on the run page.
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of an existing release to attach the builds to (leave empty to only build)"
+        required: false
+        default: ""
+  release:
+    types: [published]
   push:
-    tags: ["v*"]
+    tags: ["v*", "V*"]
+
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 permissions:
   contents: write
@@ -28,8 +40,8 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ startsWith(github.ref, 'refs/tags/') }}
-          tags: ${{ steps.img.outputs.name }}:${{ github.ref_name }},${{ steps.img.outputs.name }}:latest
+          push: ${{ env.TAG != '' }}
+          tags: ${{ steps.img.outputs.name }}:${{ env.TAG || github.ref_name }},${{ steps.img.outputs.name }}:latest
 
   desktop:
     name: Desktop (${{ matrix.name }})
@@ -60,8 +72,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: crates/codex-desktop
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: Codex ${{ github.ref_name }}
+          tagName: ${{ env.TAG }}
+          releaseName: Codex ${{ env.TAG }}
           releaseDraft: true
           args: ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
@@ -96,6 +108,15 @@ jobs:
         run: |
           cargo tauri android init
           cargo tauri android build --apk --aab
+      - name: Attach to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p out
+          find crates/codex-desktop/gen/android/app/build/outputs \( -name '*.apk' -o -name '*.aab' \) -exec cp {} out/ \;
+          for f in out/*; do mv "$f" "out/Codex_${TAG#[vV]}_android_$(basename "$f")"; done
+          gh release upload "$TAG" out/* --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: codex-android

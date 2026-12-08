@@ -1,0 +1,246 @@
+use codex_core::*;
+use leptos::prelude::*;
+use std::cell::RefCell;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Route {
+    Home,
+    Portal,
+    Login,
+    Space(String),
+    Page { id: String, comment: Option<String>, row: Option<String> },
+    Search(String),
+    Ai(String),
+    Analytics,
+    Automations,
+    Admin(String),
+    Glossary,
+    Settings,
+    Share { token: String, page: Option<String> },
+    Embed(String),
+    Sso(String),
+}
+
+fn query_param(q: &str, key: &str) -> Option<String> {
+    q.split('&').find_map(|kv| kv.strip_prefix(&format!("{key}="))).map(|v| js_sys::decode_uri_component(v).ok().and_then(|s| s.as_string()).unwrap_or_else(|| v.to_string()))
+}
+
+impl Route {
+    pub fn parse(hash: &str) -> Route {
+        let h = hash.trim_start_matches('#');
+        let (path, q) = h.split_once('?').unwrap_or((h, ""));
+        let parts: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        match parts.as_slice() {
+            [] => Route::Home,
+            ["portal"] => Route::Portal,
+            ["login"] => Route::Login,
+            ["space", id] => Route::Space(id.to_string()),
+            ["page", id] => Route::Page { id: id.to_string(), comment: query_param(q, "comment"), row: query_param(q, "row") },
+            ["search"] => Route::Search(query_param(q, "q").unwrap_or_default()),
+            ["ai"] => Route::Ai(query_param(q, "q").unwrap_or_default()),
+            ["analytics"] => Route::Analytics,
+            ["automations"] => Route::Automations,
+            ["admin"] => Route::Admin("users".into()),
+            ["admin", tab] => Route::Admin(tab.to_string()),
+            ["glossary"] => Route::Glossary,
+            ["settings"] => Route::Settings,
+            ["s", token] => Route::Share { token: token.to_string(), page: query_param(q, "page") },
+            ["embed", id] => Route::Embed(id.to_string()),
+            ["sso"] => Route::Sso(query_param(q, "token").unwrap_or_default()),
+            _ => Route::Home,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toast {
+    pub id: u32,
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct AppCtx {
+    pub user: RwSignal<Option<User>>,
+    pub route: RwSignal<Route>,
+    pub spaces: RwSignal<Vec<Space>>,
+    pub toasts: RwSignal<Vec<Toast>>,
+    pub info: RwSignal<ServerInfo>,
+    pub palette: RwSignal<bool>,
+    pub theme: RwSignal<String>,
+    pub tree_rev: RwSignal<u32>,
+    pub users: RwSignal<Vec<User>>,
+    pub glossary: RwSignal<Vec<GlossaryTerm>>,
+    pub sidebar_open: RwSignal<bool>,
+    pub new_page: RwSignal<Option<(String, Option<String>)>>,
+    pub unread: RwSignal<usize>,
+}
+
+thread_local! {
+    static CTX: RefCell<Option<AppCtx>> = const { RefCell::new(None) };
+}
+
+impl AppCtx {
+    pub fn new() -> Self {
+        let theme = crate::api::store_get("codex.theme").unwrap_or_else(|| "dark".into());
+        let c = AppCtx {
+            user: RwSignal::new(None),
+            route: RwSignal::new(Route::parse(&current_hash())),
+            spaces: RwSignal::new(vec![]),
+            toasts: RwSignal::new(vec![]),
+            info: RwSignal::new(ServerInfo::default()),
+            palette: RwSignal::new(false),
+            theme: RwSignal::new(theme),
+            tree_rev: RwSignal::new(0),
+            users: RwSignal::new(vec![]),
+            glossary: RwSignal::new(vec![]),
+            sidebar_open: RwSignal::new(true),
+            new_page: RwSignal::new(None),
+            unread: RwSignal::new(0),
+        };
+        CTX.with(|x| *x.borrow_mut() = Some(c));
+        c
+    }
+
+    pub fn toast(&self, kind: &str, text: impl Into<String>) {
+        let id = (js_sys::Math::random() * 1e9) as u32;
+        let t = Toast { id, kind: kind.into(), text: text.into() };
+        self.toasts.update(|v| v.push(t));
+        let toasts = self.toasts;
+        set_timeout(move || toasts.update(|v| v.retain(|t| t.id != id)), std::time::Duration::from_millis(4200));
+    }
+
+    pub fn err(&self, e: impl Into<String>) {
+        self.toast("error", e);
+    }
+
+    pub fn ok(&self, e: impl Into<String>) {
+        self.toast("ok", e);
+    }
+
+    pub fn me(&self) -> User {
+        self.user.get_untracked().unwrap_or_default()
+    }
+
+    pub fn refresh_spaces(&self) {
+        let spaces = self.spaces;
+        leptos::task::spawn_local(async move {
+            if let Ok(s) = crate::api::get::<Vec<Space>>("/api/spaces").await {
+                spaces.set(s);
+            }
+        });
+        self.tree_rev.update(|v| *v += 1);
+    }
+
+    pub fn user_name(&self, id: &str) -> String {
+        self.users.with_untracked(|u| u.iter().find(|u| u.id == id).map(|u| u.name.clone())).unwrap_or_else(|| "Someone".into())
+    }
+}
+
+pub fn ctx() -> AppCtx {
+    use_context::<AppCtx>().or_else(|| CTX.with(|c| *c.borrow())).expect("app context")
+}
+
+pub fn on_unauthorized() {
+    if let Some(c) = CTX.with(|c| *c.borrow()) {
+        c.user.set(None);
+    }
+}
+
+pub fn current_hash() -> String {
+    web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default()
+}
+
+pub fn navigate(path: &str) {
+    if let Some(w) = web_sys::window() {
+        let h = if path.starts_with('#') { path.to_string() } else { format!("#{path}") };
+        let _ = w.location().set_hash(&h);
+    }
+}
+
+pub fn now_ms() -> i64 {
+    js_sys::Date::now() as i64
+}
+
+pub fn ago(at: i64) -> String {
+    codex_core::text::fmt_ago(now_ms(), at)
+}
+
+pub fn fmt_date(at: i64) -> String {
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at as f64));
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"dateStyle".into(), &"medium".into());
+    let _ = js_sys::Reflect::set(&opts, &"timeStyle".into(), &"short".into());
+    d.to_locale_string("en-US", &opts).as_string().unwrap_or_default()
+}
+
+pub fn kind_icon(kind: &str) -> &'static str {
+    match kind {
+        "live" => "⚡",
+        "whiteboard" => "🧩",
+        "database" => "🗃️",
+        _ => "📄",
+    }
+}
+
+pub fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "live" => "Live doc",
+        "whiteboard" => "Whiteboard",
+        "database" => "Database",
+        _ => "Page",
+    }
+}
+
+pub fn page_icon(p: &PageMeta) -> String {
+    if p.icon.is_empty() {
+        kind_icon(&p.kind).to_string()
+    } else {
+        p.icon.clone()
+    }
+}
+
+pub fn uid() -> String {
+    let a = (js_sys::Math::random() * 1e16) as u64;
+    let b = (js_sys::Math::random() * 1e16) as u64;
+    format!("{:08x}{:08x}", a as u32, b as u32)
+}
+
+/// Run an async task and toast its error.
+pub fn spawn<F>(f: F)
+where
+    F: std::future::Future<Output = Result<(), String>> + 'static,
+{
+    let c = ctx();
+    leptos::task::spawn_local(async move {
+        if let Err(e) = f.await {
+            c.err(e);
+        }
+    });
+}
+
+pub fn confirm(msg: &str) -> bool {
+    web_sys::window().and_then(|w| w.confirm_with_message(msg).ok()).unwrap_or(false)
+}
+
+pub fn prompt(msg: &str, default: &str) -> Option<String> {
+    web_sys::window().and_then(|w| w.prompt_with_message_and_default(msg, default).ok()).flatten()
+}
+
+pub fn copy_text(s: &str) {
+    if let Some(w) = web_sys::window() {
+        let p = w.navigator().clipboard().write_text(s);
+        // swallow permission errors (e.g. insecure context) instead of an unhandled rejection
+        leptos::task::spawn_local(async move {
+            let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+        });
+    }
+}
+
+pub fn origin() -> String {
+    let b = crate::api::base();
+    if !b.is_empty() {
+        return b;
+    }
+    web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default()
+}

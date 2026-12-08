@@ -1,0 +1,675 @@
+//! A single page: header, metadata, editing/publishing lifecycle and side panels. Dispatches
+//! to the document editor, whiteboard or database by page kind.
+
+use crate::{
+    api,
+    blocks_view::{BlocksView, DocCtx, FloatingToc},
+    editor::{Ed, Editor},
+    home::PresenceStack,
+    icons::Icon,
+    realtime::Room,
+    state::*,
+};
+use codex_core::*;
+use leptos::prelude::*;
+use serde_json::json;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Panel {
+    None,
+    Comments,
+    History,
+    Analytics,
+    Tasks,
+}
+
+#[component]
+pub fn PageView(
+    id: String,
+    #[prop(default = None)] comment: Option<String>,
+    #[prop(default = None)] row: Option<String>,
+    #[prop(optional)] embed: bool,
+) -> impl IntoView {
+    let page = RwSignal::new(None::<PageFull>);
+    let error = RwSignal::new(None::<String>);
+    let rev = RwSignal::new(0u32);
+    let idv = StoredValue::new(id.clone());
+    Effect::new(move |_| {
+        rev.track();
+        let id = idv.get_value();
+        leptos::task::spawn_local(async move {
+            match api::get::<PageFull>(&format!("/api/pages/{id}")).await {
+                Ok(p) => {
+                    error.set(None);
+                    page.set(Some(p));
+                }
+                Err(e) => error.set(Some(e)),
+            }
+        });
+    });
+    // record the view once
+    {
+        let id = id.clone();
+        leptos::task::spawn_local(async move {
+            let _ = api::post::<_, serde_json::Value>(&format!("/api/pages/{id}/view"), &json!({})).await;
+        });
+    }
+    let comment = StoredValue::new(comment);
+    let row = StoredValue::new(row);
+    view! {
+        {move || {
+            if let Some(e) = error.get() {
+                if e == "restricted:elevate" {
+                    return view! { <BreakGlass id=idv.get_value() on_done=Callback::new(move |_| rev.update(|r| *r += 1))/> }.into_any();
+                }
+                return view! { <div class="page-wrap"><div class="empty big"><div class="empty-icon">"🔒"</div><h2>"Can't open this page"</h2><p class="muted">{e}</p><a class="btn" href="#/">"Back home"</a></div></div> }.into_any();
+            }
+            // re-mount the body only when the page identity/kind changes, not on every reload
+            let key = page.with(|p| p.as_ref().map(|p| format!("{}:{}", p.meta.id, p.meta.kind)));
+            match key {
+                None => view! { <div class="page-wrap"><div class="skeleton title"></div><div class="skeleton"></div><div class="skeleton"></div></div> }.into_any(),
+                Some(_) => {
+                    let full = page.get_untracked().unwrap();
+                    view! { <PageBody initial=full page=page reload=rev comment=comment.get_value() row=row.get_value() embed=embed/> }.into_any()
+                }
+            }
+        }}
+    }
+}
+
+#[component]
+fn BreakGlass(id: String, on_done: Callback<()>) -> impl IntoView {
+    let reason = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let submit = move |_| {
+        let id = id.clone();
+        let j = reason.get_untracked();
+        busy.set(true);
+        spawn(async move {
+            let r = api::post::<_, serde_json::Value>(&format!("/api/pages/{id}/elevate"), &json!({ "justification": j })).await;
+            busy.set(false);
+            r?;
+            ctx().toast("warn", "Temporary access granted for 1 hour. The page author has been notified and this is in the audit log.");
+            on_done.run(());
+            Ok(())
+        });
+    };
+    view! {
+        <div class="page-wrap narrow">
+            <div class="card breakglass">
+                <div class="row gap"><span class="bg-icon"><Icon name="shield" size=22/></span><h2>"Restricted page"</h2></div>
+                <p class="muted">"This page is restricted to specific people. As an organization admin you can request emergency (break-glass) access. Access lasts one hour, is recorded in the tamper-evident audit log, and the page author is alerted immediately."</p>
+                <label class="field">"Justification"
+                    <textarea class="input" rows="3" placeholder="e.g. Incident SEV-1 #4821: need the runbook while the owner is unreachable"
+                        prop:value=move || reason.get() on:input=move |ev| reason.set(event_target_value(&ev))></textarea>
+                </label>
+                <div class="row gap">
+                    <button class="btn danger" disabled=move || busy.get() || reason.get().trim().len() < 15 on:click=submit><Icon name="key"/>"Request break-glass access"</button>
+                    <a class="btn ghost" href="#/">"Cancel"</a>
+                    <span class="muted xs">{move || format!("{} / 15 characters minimum", reason.get().trim().len())}</span>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, comment: Option<String>, row: Option<String>, embed: bool) -> impl IntoView {
+    let c = ctx();
+    let id = initial.meta.id.clone();
+    let kind = initial.meta.kind.clone();
+    let doc = DocCtx::new(&id, None);
+    provide_context(doc);
+    doc.blocks.set(initial.blocks.clone());
+    doc.children.set(initial.children.clone());
+    let room = Room::open(id.clone());
+    let title = RwSignal::new(initial.meta.title.clone());
+    let panel = RwSignal::new(if comment.is_some() { Panel::Comments } else { Panel::None });
+    let comments_rev = RwSignal::new(0u32);
+    let pending_comment = RwSignal::new(None::<(String, String)>);
+    let task_quote = RwSignal::new(None::<(String, String)>);
+    let share_open = RwSignal::new(false);
+    let recorder = RwSignal::new(false);
+    let editing = RwSignal::new(initial.meta.kind == "live" || (initial.published.is_none() && initial.can_edit));
+    let can_edit = initial.can_edit;
+    let idv = StoredValue::new(id.clone());
+
+    // keep doc state in sync with reloads (e.g. after publish/restore)
+    Effect::new(move |prev: Option<()>| {
+        let p = page.get();
+        if prev.is_some() {
+            if let Some(p) = p {
+                doc.blocks.set(p.blocks.clone());
+                doc.children.set(p.children.clone());
+                title.set(p.meta.title.clone());
+            }
+        }
+    });
+
+    room.subscribe(move |m| match m {
+        WsMsg::Block { block, .. } => {
+            doc.blocks.update(|v| {
+                match v.iter_mut().find(|x| x.id == block.id) {
+                    Some(x) => *x = block,
+                    None => v.push(block),
+                }
+                v.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap_or(std::cmp::Ordering::Equal));
+            });
+        }
+        WsMsg::BlockDel { id, .. } => doc.blocks.update(|v| v.retain(|b| b.id != id)),
+        WsMsg::Title { title: t, .. } => title.set(t),
+        WsMsg::CommentsChanged { .. } => comments_rev.update(|r| *r += 1),
+        WsMsg::Reload { .. } => reload.update(|r| *r += 1),
+        _ => {}
+    });
+
+    let ed = Ed {
+        doc,
+        live: room.live,
+        focused: RwSignal::new(None),
+        slash: RwSignal::new(None),
+        toolbar: RwSignal::new(None),
+        collapsed: RwSignal::new(vec![]),
+        gens: StoredValue::new(Default::default()),
+        focus_req: RwSignal::new(None),
+        on_comment: Callback::new(move |(b, q): (String, String)| {
+            pending_comment.set(Some((b, q)));
+            panel.set(Panel::Comments);
+        }),
+        on_task: Callback::new(move |x: (String, String)| task_quote.set(Some(x))),
+        recorder,
+    };
+
+    // title editing (debounced, realtime)
+    let title_seq = StoredValue::new(0u32);
+    let on_title = move |ev: leptos::ev::Event| {
+        let v = event_target_value(&ev);
+        title.set(v.clone());
+        title_seq.update_value(|s| *s += 1);
+        let my = title_seq.get_value();
+        set_timeout(
+            move || {
+                if title_seq.try_get_value() == Some(my) {
+                    room.live.send(&WsMsg::Title { from: String::new(), title: v.clone() });
+                    c.tree_rev.update(|r| *r += 1);
+                }
+            },
+            std::time::Duration::from_millis(400),
+        );
+    };
+
+    let meta = Memo::new(move |_| page.get().map(|p| p.meta).unwrap_or_default());
+    let full = move || page.get().unwrap_or_default();
+
+    let toggle = move |p: Panel| panel.update(|x| *x = if *x == p { Panel::None } else { p });
+
+    let publish = move |_| {
+        let id = idv.get_value();
+        let Some(msg) = prompt("Publish a new version — what changed? (optional)", "") else { return };
+        spawn(async move {
+            let m: PageMeta = api::post(&format!("/api/pages/{id}/publish"), &json!({ "message": msg, "notify_watchers": true })).await?;
+            ctx().ok(format!("Published version {}", m.version));
+            editing.set(false);
+            reload.update(|r| *r += 1);
+            Ok(())
+        });
+    };
+
+    let star = move |_| {
+        let id = idv.get_value();
+        spawn(async move {
+            let _: serde_json::Value = api::post(&format!("/api/pages/{id}/star"), &json!({})).await?;
+            reload.update(|r| *r += 1);
+            Ok(())
+        });
+    };
+
+    let set_icon = move |_| {
+        if !can_edit {
+            return;
+        }
+        let id = idv.get_value();
+        let Some(icon) = prompt("Page icon (emoji)", &meta.get_untracked().icon) else { return };
+        spawn(async move {
+            let _: PageMeta = api::put(&format!("/api/pages/{id}"), &json!({ "icon": icon })).await?;
+            reload.update(|r| *r += 1);
+            ctx().tree_rev.update(|r| *r += 1);
+            Ok(())
+        });
+    };
+
+    let add_label = move |_| {
+        let id = idv.get_value();
+        let Some(l) = prompt("Add labels (comma separated)", "") else { return };
+        let mut labels = meta.get_untracked().labels;
+        labels.extend(l.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        spawn(async move {
+            let _: PageMeta = api::put(&format!("/api/pages/{id}"), &json!({ "labels": labels })).await?;
+            reload.update(|r| *r += 1);
+            Ok(())
+        });
+    };
+    let remove_label = move |l: String| {
+        let id = idv.get_value();
+        let labels: Vec<String> = meta.get_untracked().labels.into_iter().filter(|x| *x != l).collect();
+        spawn(async move {
+            let _: PageMeta = api::put(&format!("/api/pages/{id}"), &json!({ "labels": labels })).await?;
+            reload.update(|r| *r += 1);
+            Ok(())
+        });
+    };
+
+    let more_open = RwSignal::new(false);
+    let kind_s = StoredValue::new(kind.clone());
+
+    let body = match kind.as_str() {
+        "whiteboard" => view! { <crate::whiteboard::Whiteboard page=initial.clone() room=room/> }.into_any(),
+        "database" => view! { <crate::database::DatabaseView page=initial.clone() room=room open_row=row/> }.into_any(),
+        _ => {
+            let has_published = initial.published.is_some();
+            view! {
+                <div class="doc-layout">
+                    <div class="doc-main">
+                        {move || {
+                            if editing.get() && can_edit {
+                                view! { <Editor ed=ed can_edit=true/> }.into_any()
+                            } else {
+                                let blocks = page.with(|p| p.as_ref().map(|p| p.published.clone().unwrap_or_else(|| p.blocks.clone()))).unwrap_or_default();
+                                if blocks.is_empty() {
+                                    view! { <div class="empty sm">"This page is empty."</div> }.into_any()
+                                } else {
+                                    view! { <BlocksView blocks=blocks/> }.into_any()
+                                }
+                            }
+                        }}
+                    </div>
+                    {(!embed).then(|| view! { <FloatingToc blocks=Signal::derive(move || doc.blocks.get())/> })}
+                </div>
+                {move || (!editing.get() && can_edit && has_published && kind_s.get_value() == "page" && page.with(|p| p.as_ref().map(|p| p.meta.updated_at > p.meta.published_at + 2000).unwrap_or(false)))
+                    .then(|| view! { <div class="banner info">"This page has unpublished changes."</div> })}
+            }
+            .into_any()
+        }
+    };
+
+    let is_doc = matches!(kind.as_str(), "page" | "live");
+
+    view! {
+        <div class=format!("page-shell kind-{kind}") class:embed=embed class:with-panel=move || panel.get() != Panel::None>
+            <div class="page-main">
+                {(!embed).then(|| view! {
+                    <div class="page-topbar">
+                        <nav class="crumbs">
+                            {move || { let f = full(); view! {
+                                <a href=format!("#/space/{}", f.space.id)>{f.space.icon.clone()}" "{f.space.name.clone()}</a>
+                                {f.crumbs.iter().map(|cr| view! { <Icon name="chev-right" size=12/><a href=format!("#/page/{}", cr.id)>{cr.title.clone()}</a> }).collect_view()}
+                            } }}
+                        </nav>
+                        <div class="grow"></div>
+                        <span class="conn-dot" class:on=move || room.live.connected.get() title=move || if room.live.connected.get() { "Live — changes sync instantly" } else { "Reconnecting…" }></span>
+                        <PresenceStack peers=Signal::derive(move || room.live.others())/>
+                        {move || {
+                            let f = full();
+                            let k = f.meta.kind.clone();
+                            (k == "page" && f.can_edit).then(|| if editing.get() {
+                                view! {
+                                    <button class="btn ghost sm" on:click=move |_| { editing.set(false); reload.update(|r| *r += 1); }>"Done"</button>
+                                    <button class="btn primary sm" on:click=publish><Icon name="send"/>"Publish"</button>
+                                }.into_any()
+                            } else {
+                                view! { <button class="btn primary sm" on:click=move |_| editing.set(true)><Icon name="edit"/>"Edit"</button> }.into_any()
+                            })
+                        }}
+                        <button class="icon-btn" class:active=move || full().starred title="Star" on:click=star><Icon name="star"/></button>
+                        <button class="btn sm" on:click=move |_| share_open.set(true)><Icon name="share"/>"Share"</button>
+                        <button class="icon-btn" class:active=move || panel.get() == Panel::Comments title="Comments" on:click=move |_| toggle(Panel::Comments)><Icon name="message"/></button>
+                        {is_doc.then(|| view! { <button class="icon-btn" class:active=move || panel.get() == Panel::History title="Version history" on:click=move |_| toggle(Panel::History)><Icon name="history"/></button> })}
+                        <button class="icon-btn" class:active=move || panel.get() == Panel::Analytics title="Analytics" on:click=move |_| toggle(Panel::Analytics)><Icon name="chart"/></button>
+                        <div class="menu-wrap">
+                            <button class="icon-btn" title="More" on:click=move |_| more_open.update(|o| *o = !*o)><Icon name="more"/></button>
+                            <Show when=move || more_open.get()>
+                                <MoreMenu page=page reload=reload close=Callback::new(move |_| more_open.set(false)) panel=panel recorder=recorder/>
+                            </Show>
+                        </div>
+                    </div>
+                })}
+                <div class="page-content" class:wide=!is_doc>
+                    <div class="page-head">
+                        <button class="page-icon" on:click=set_icon title="Change icon">{move || page_icon(&meta.get())}</button>
+                        {move || if can_edit && (editing.get() || !is_doc) {
+                            view! { <input class="title-input" placeholder="Untitled" prop:value=move || title.get() on:input=on_title/> }.into_any()
+                        } else {
+                            view! { <h1 class="title">{move || title.get()}</h1> }.into_any()
+                        }}
+                        <div class="page-meta">
+                            {move || { let f = full(); view! {
+                                <span class="chip kind">{kind_icon(&f.meta.kind)}" "{kind_label(&f.meta.kind)}</span>
+                                {(f.meta.kind == "page").then(|| if f.meta.version > 0 {
+                                    view! { <span class="chip ok">{format!("v{} published", f.meta.version)}</span> }.into_any()
+                                } else { view! { <span class="chip warn">"Draft"</span> }.into_any() })}
+                                {f.meta.restricted.then(|| view! { <span class="chip danger"><Icon name="lock" size=12/>" Restricted"</span> })}
+                                {f.elevated.then(|| view! { <span class="chip danger"><Icon name="shield" size=12/>" Break-glass access"</span> })}
+                                <span class="muted sm">{format!("By {} · edited {} by {}", f.author_name, ago(f.meta.updated_at), f.editor_name)}</span>
+                            } }}
+                        </div>
+                        <div class="labels-row">
+                            {move || meta.get().labels.into_iter().map(|l| {
+                                let l2 = l.clone();
+                                view! { <span class="label"><a href=format!("#/search?q=&label={}", l)>"#"{l.clone()}</a>
+                                    {can_edit.then(|| view! { <button class="x" on:click=move |_| remove_label(l2.clone())>"×"</button> })}</span> }
+                            }).collect_view()}
+                            {can_edit.then(|| view! { <button class="label add" on:click=add_label><Icon name="tag" size=12/>" Add label"</button> })}
+                        </div>
+                    </div>
+                    {body}
+                    {(is_doc && !embed).then(|| view! { <ChildPages/> })}
+                </div>
+            </div>
+            {move || match panel.get() {
+                Panel::None => ().into_any(),
+                Panel::Comments => view! {
+                    <aside class="side-panel">
+                        <crate::comments::CommentsPanel page_id=idv.get_value() can_comment=full().can_comment focus=comment.clone() rev=comments_rev pending=pending_comment room=room on_close=Callback::new(move |_| panel.set(Panel::None))/>
+                    </aside>
+                }.into_any(),
+                Panel::History => view! {
+                    <aside class="side-panel wide">
+                        <crate::history::HistoryPanel page_id=idv.get_value() can_edit=can_edit on_restore=Callback::new(move |_| { editing.set(false); reload.update(|r| *r += 1); }) on_close=Callback::new(move |_| panel.set(Panel::None))/>
+                    </aside>
+                }.into_any(),
+                Panel::Analytics => view! {
+                    <aside class="side-panel">
+                        <crate::analytics::PageStatsPanel page_id=idv.get_value() on_close=Callback::new(move |_| panel.set(Panel::None))/>
+                    </aside>
+                }.into_any(),
+                Panel::Tasks => view! {
+                    <aside class="side-panel">
+                        <TasksPanel page_id=idv.get_value() on_close=Callback::new(move |_| panel.set(Panel::None))/>
+                    </aside>
+                }.into_any(),
+            }}
+        </div>
+        <Show when=move || share_open.get()>
+            <crate::share::ShareDialog page=full() on_close=Callback::new(move |_| { share_open.set(false); reload.update(|r| *r += 1); })/>
+        </Show>
+        {move || task_quote.get().map(|(_, quote)| view! {
+            <TaskModal page_id=idv.get_value() quote=quote on_close=Callback::new(move |_| task_quote.set(None)) on_created=Callback::new(move |_| panel.set(Panel::Tasks))/>
+        })}
+        <Show when=move || recorder.get()>
+            <crate::video::Recorder space=full().space.id on_close=Callback::new(move |_| recorder.set(false)) on_done=Callback::new(move |m: Media| {
+                recorder.set(false);
+                let after = ed.focused.get_untracked().or_else(|| doc.blocks.with_untracked(|v| v.last().map(|b| b.id.clone())));
+                if kind_s.get_value() == "page" { editing.set(true); }
+                ed.insert_after(after.as_deref(), "video", "", json!({ "media_id": m.id, "name": m.name }));
+                ctx().ok("Video message added");
+            })/>
+        </Show>
+    }
+}
+
+#[component]
+fn ChildPages() -> impl IntoView {
+    let doc = expect_context::<DocCtx>();
+    view! {
+        {move || {
+            let kids = doc.children.get();
+            (!kids.is_empty()).then(|| view! {
+                <div class="child-pages">
+                    <div class="label-sm">"Pages in this section"</div>
+                    <div class="child-grid">
+                        {kids.into_iter().map(|p| view! {
+                            <a class="child-card" href=format!("#/page/{}", p.id)>
+                                <span class="child-icon">{page_icon(&p)}</span>
+                                <span class="truncate">{p.title.clone()}</span>
+                            </a>
+                        }).collect_view()}
+                    </div>
+                </div>
+            })
+        }}
+    }
+}
+
+#[component]
+fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Callback<()>, panel: RwSignal<Panel>, recorder: RwSignal<bool>) -> impl IntoView {
+    let c = ctx();
+    let f = page.get_untracked().unwrap_or_default();
+    let id = StoredValue::new(f.meta.id.clone());
+    let kind = f.meta.kind.clone();
+    let can_edit = f.can_edit;
+    let convert = move |_| {
+        close.run(());
+        let id = id.get_value();
+        spawn(async move {
+            let m: PageMeta = api::post(&format!("/api/pages/{id}/convert"), &json!({})).await?;
+            ctx().ok(format!("Converted to {}", kind_label(&m.kind).to_lowercase()));
+            ctx().tree_rev.update(|r| *r += 1);
+            page.set(None);
+            reload.update(|r| *r += 1);
+            Ok(())
+        });
+    };
+    let archive = move |_| {
+        close.run(());
+        if !confirm("Archive this page and everything under it? You can restore it from the space's archive.") {
+            return;
+        }
+        let id = id.get_value();
+        let space = page.get_untracked().map(|p| p.space.id).unwrap_or_default();
+        spawn(async move {
+            let _: serde_json::Value = api::post(&format!("/api/pages/{id}/archive"), &json!({})).await?;
+            ctx().ok("Archived");
+            ctx().tree_rev.update(|r| *r += 1);
+            navigate(&format!("/space/{space}"));
+            Ok(())
+        });
+    };
+    let delete = move |_| {
+        close.run(());
+        if !confirm("Permanently delete this page and its children? This cannot be undone.") {
+            return;
+        }
+        let id = id.get_value();
+        let space = page.get_untracked().map(|p| p.space.id).unwrap_or_default();
+        spawn(async move {
+            let _: serde_json::Value = api::del(&format!("/api/pages/{id}")).await?;
+            ctx().ok("Deleted");
+            ctx().tree_rev.update(|r| *r += 1);
+            navigate(&format!("/space/{space}"));
+            Ok(())
+        });
+    };
+    let move_to = move |_| {
+        close.run(());
+        let spaces = c.spaces.get_untracked();
+        let list = spaces.iter().map(|s| format!("{} ({})", s.key, s.name)).collect::<Vec<_>>().join(", ");
+        let Some(key) = prompt(&format!("Move to which space? Enter its key: {list}"), "") else { return };
+        let Some(sp) = spaces.into_iter().find(|s| s.key.eq_ignore_ascii_case(key.trim())) else {
+            c.err("No space with that key");
+            return;
+        };
+        let id = id.get_value();
+        spawn(async move {
+            let _: PageMeta = api::put(&format!("/api/pages/{id}"), &json!({ "space_id": sp.id })).await?;
+            ctx().ok(format!("Moved to {}", sp.name));
+            ctx().tree_rev.update(|r| *r += 1);
+            reload.update(|r| *r += 1);
+            Ok(())
+        });
+    };
+    let summarize = move |_| {
+        close.run(());
+        let id = id.get_value();
+        spawn(async move {
+            ctx().toast("info", "✨ Summarizing…");
+            let r: AiResp = api::post("/api/ai", &AiReq { op: "summarize".into(), page_id: Some(id), ..Default::default() }).await?;
+            crate::ai_panel::show_result("Summary", r);
+            Ok(())
+        });
+    };
+    let embed_link = move |_| {
+        close.run(());
+        copy_text(&format!("{}/#/embed/{}", origin(), id.get_value()));
+        ctx().ok("Embed link copied");
+    };
+    let export_md = move |_| {
+        close.run(());
+        let p = page.get_untracked().unwrap_or_default();
+        let md = to_markdown(&p);
+        download(&format!("{}.md", p.meta.title), &md, "text/markdown");
+    };
+    let is_doc = matches!(kind.as_str(), "page" | "live");
+    view! {
+        <div class="menu" on:mouseleave=move |_| close.run(())>
+            {(is_doc && can_edit).then(|| view! {
+                <button class="menu-item" on:click=convert><Icon name="refresh"/>{if kind == "live" { "Convert to structured page" } else { "Convert to live doc" }}</button>
+            })}
+            {(can_edit && kind != "database").then(|| view! { <button class="menu-item" on:click=move |_| { close.run(()); recorder.set(true); }><Icon name="video"/>"Record video message"</button> })}
+            <button class="menu-item" on:click=summarize><Icon name="sparkles"/>"Summarize with AI"</button>
+            <button class="menu-item" on:click=move |_| { close.run(()); panel.set(Panel::Tasks); }><Icon name="check"/>"Linked tasks"</button>
+            <button class="menu-item" on:click=embed_link><Icon name="code"/>"Copy embed link"</button>
+            {is_doc.then(|| view! { <button class="menu-item" on:click=export_md><Icon name="file"/>"Export as Markdown"</button> })}
+            {can_edit.then(|| view! {
+                <button class="menu-item" on:click=move_to><Icon name="grid"/>"Move to space…"</button>
+                <div class="menu-sep"></div>
+                <button class="menu-item" on:click=archive><Icon name="archive"/>"Archive"</button>
+                <button class="menu-item danger" on:click=delete><Icon name="trash"/>"Delete"</button>
+            })}
+        </div>
+    }
+}
+
+pub fn download(name: &str, content: &str, mime: &str) {
+    let arr = js_sys::Array::new();
+    arr.push(&wasm_bindgen::JsValue::from_str(content));
+    let opts = web_sys::BlobPropertyBag::new();
+    opts.set_type(mime);
+    let Ok(blob) = web_sys::Blob::new_with_str_sequence_and_options(&arr, &opts) else { return };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else { return };
+    use wasm_bindgen::JsCast;
+    let a: web_sys::HtmlAnchorElement = document().create_element("a").unwrap().unchecked_into();
+    a.set_href(&url);
+    a.set_download(name);
+    a.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+}
+
+fn to_markdown(p: &PageFull) -> String {
+    let mut out = format!("# {}\n\n", p.meta.title);
+    let blocks = p.published.clone().filter(|_| p.meta.kind == "page").unwrap_or_else(|| p.blocks.clone());
+    let mut n = 0;
+    for b in blocks {
+        let t = text::strip_html(&b.text);
+        if b.kind != "numbered" {
+            n = 0;
+        }
+        let line = match b.kind.as_str() {
+            "h1" => format!("## {t}"),
+            "h2" => format!("### {t}"),
+            "h3" => format!("#### {t}"),
+            "bullet" => format!("- {t}"),
+            "numbered" => {
+                n += 1;
+                format!("{n}. {t}")
+            }
+            "todo" => format!("- [{}] {t}", if b.props["checked"].as_bool().unwrap_or(false) { "x" } else { " " }),
+            "quote" => format!("> {t}"),
+            "callout" => format!("> {} {t}", b.props["emoji"].as_str().unwrap_or("💡")),
+            "code" => format!("```\n{t}\n```"),
+            "divider" => "---".into(),
+            "embed" => b.props["url"].as_str().unwrap_or("").to_string(),
+            "image" | "video" => format!("[{}]", b.kind),
+            _ => t,
+        };
+        out.push_str(&line);
+        out.push_str("\n\n");
+    }
+    out
+}
+
+#[component]
+fn TasksPanel(page_id: String, on_close: Callback<()>) -> impl IntoView {
+    let tasks = RwSignal::new(None::<Vec<TaskLink>>);
+    leptos::task::spawn_local(async move {
+        tasks.set(Some(api::get(&format!("/api/pages/{page_id}/tasks")).await.unwrap_or_default()));
+    });
+    view! {
+        <div class="panel-head"><h3>"Linked tasks"</h3><button class="icon-btn" on:click=move |_| on_close.run(())><Icon name="x"/></button></div>
+        <p class="muted sm">"Highlight text in the editor and choose ✅ to turn it into a task in a database or an external tracker."</p>
+        {move || match tasks.get() {
+            None => view! { <div class="skeleton"></div> }.into_any(),
+            Some(t) if t.is_empty() => view! { <div class="empty sm">"No tasks created from this page yet."</div> }.into_any(),
+            Some(t) => t.into_iter().map(|t| view! {
+                <div class="task-card">
+                    <div class="row gap"><Icon name="check"/><b class="grow">{t.title.clone()}</b><span class="chip xs">{t.status.clone()}</span></div>
+                    <blockquote class="muted sm">{t.quote.clone()}</blockquote>
+                    <div class="row gap xs muted">
+                        <span>{t.integration.clone()}</span><span>"·"</span><span>{ago(t.created_at)}</span>
+                        {(!t.external_url.is_empty()).then(|| view! { <a href=t.external_url.clone() target="_blank">"Open ↗"</a> })}
+                    </div>
+                </div>
+            }).collect_view().into_any(),
+        }}
+    }
+}
+
+#[component]
+pub fn TaskModal(page_id: String, quote: String, on_close: Callback<()>, on_created: Callback<()>) -> impl IntoView {
+    let title = RwSignal::new(quote.chars().take(80).collect::<String>());
+    let dbs = RwSignal::new(Vec::<PageMeta>::new());
+    let ints = RwSignal::new(Vec::<Integration>::new());
+    let target = RwSignal::new(String::new());
+    leptos::task::spawn_local(async move {
+        let d: Vec<PageMeta> = api::get("/api/databases").await.unwrap_or_default();
+        let i: Vec<Integration> = api::get("/api/integrations").await.unwrap_or_default();
+        if target.get_untracked().is_empty() {
+            if let Some(f) = d.first() {
+                target.set(format!("db:{}", f.id));
+            } else if let Some(f) = i.first() {
+                target.set(format!("int:{}", f.id));
+            }
+        }
+        dbs.set(d);
+        ints.set(i);
+    });
+    let quote_s = StoredValue::new(quote.clone());
+    let create = move |_| {
+        let t = target.get_untracked();
+        let (db_id, integration_id) = match t.split_once(':') {
+            Some(("db", id)) => (Some(id.to_string()), None),
+            Some(("int", id)) => (None, Some(id.to_string())),
+            _ => (None, None),
+        };
+        let body = json!({ "page_id": page_id, "quote": quote_s.get_value(), "title": title.get_untracked(), "db_id": db_id, "integration_id": integration_id });
+        spawn(async move {
+            let t: TaskLink = api::post("/api/tasks", &body).await?;
+            ctx().ok(format!("Task created in {}", t.integration));
+            on_close.run(());
+            on_created.run(());
+            Ok(())
+        });
+    };
+    view! {
+        <div class="modal-backdrop" on:click=move |_| on_close.run(())>
+            <div class="modal" on:click=|ev| ev.stop_propagation()>
+                <h3>"Create task from highlight"</h3>
+                <blockquote class="quote">{quote}</blockquote>
+                <label class="field">"Title"<input class="input" prop:value=move || title.get() on:input=move |ev| title.set(event_target_value(&ev))/></label>
+                <label class="field">"Create in"
+                    <select class="input" on:change=move |ev| target.set(event_target_value(&ev)) prop:value=move || target.get()>
+                        <optgroup label="Codex databases">
+                            {move || dbs.get().into_iter().map(|d| view! { <option value=format!("db:{}", d.id)>{format!("{} {}", page_icon(&d), d.title)}</option> }).collect_view()}
+                        </optgroup>
+                        <optgroup label="Connected tools">
+                            {move || ints.get().into_iter().map(|i| view! { <option value=format!("int:{}", i.id)>{format!("{} ({})", i.name, i.kind)}</option> }).collect_view()}
+                        </optgroup>
+                    </select>
+                </label>
+                <div class="row gap end">
+                    <button class="btn ghost" on:click=move |_| on_close.run(())>"Cancel"</button>
+                    <button class="btn primary" disabled=move || target.get().is_empty() || title.get().trim().is_empty() on:click=create>"Create task"</button>
+                </div>
+            </div>
+        </div>
+    }
+}

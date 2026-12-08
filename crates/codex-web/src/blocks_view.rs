@@ -1,0 +1,404 @@
+//! Read-only rendering of document blocks plus the rich widgets (macros, media, embeds,
+//! charts, flows) shared with the editor.
+
+use crate::{api, charts, icons::Icon, state::*};
+use codex_core::*;
+use leptos::prelude::*;
+use serde_json::Value;
+
+#[derive(Clone, Copy)]
+pub struct DocCtx {
+    pub page_id: StoredValue<String>,
+    pub children: RwSignal<Vec<PageMeta>>,
+    pub blocks: RwSignal<Vec<Block>>,
+    pub share: StoredValue<Option<String>>,
+}
+
+impl DocCtx {
+    pub fn new(page_id: &str, share: Option<String>) -> Self {
+        DocCtx { page_id: StoredValue::new(page_id.to_string()), children: RwSignal::new(vec![]), blocks: RwSignal::new(vec![]), share: StoredValue::new(share) }
+    }
+}
+
+pub fn media_src(id: &str) -> String {
+    match use_context::<DocCtx>().and_then(|d| d.share.get_value()) {
+        Some(share) => format!("{}/api/media/{id}?share={share}", api::base()),
+        None => api::media_url(id),
+    }
+}
+
+/// Wrap glossary terms in hoverable <abbr> elements (text segments only).
+pub fn highlight_terms(html: &str, terms: &[GlossaryTerm]) -> String {
+    if terms.is_empty() || html.is_empty() {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    let mut in_link = false;
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            let (text, tail) = rest.split_at(lt);
+            out.push_str(&if in_link { text.to_string() } else { replace_terms(text, terms) });
+            let gt = tail.find('>').map(|g| g + 1).unwrap_or(tail.len());
+            let tag = &tail[..gt];
+            if tag.starts_with("<a") || tag.starts_with("<code") {
+                in_link = true;
+            } else if tag.starts_with("</a") || tag.starts_with("</code") {
+                in_link = false;
+            }
+            out.push_str(tag);
+            rest = &tail[gt..];
+        } else {
+            out.push_str(&if in_link { rest.to_string() } else { replace_terms(rest, terms) });
+            break;
+        }
+    }
+    out
+}
+
+fn replace_terms(text: &str, terms: &[GlossaryTerm]) -> String {
+    let out = text.to_string();
+    for t in terms {
+        for word in std::iter::once(&t.term).chain(t.aliases.iter()) {
+            if word.len() < 2 {
+                continue;
+            }
+            let mut result = String::new();
+            let mut i = 0;
+            let bytes = out.as_bytes();
+            let lower = out.to_lowercase();
+            let w = word.to_lowercase();
+            let mut changed = false;
+            while let Some(pos) = lower[i..].find(&w) {
+                let s = i + pos;
+                let e = s + w.len();
+                let before_ok = s == 0 || !(bytes[s - 1] as char).is_alphanumeric();
+                let after_ok = e >= bytes.len() || !(bytes[e] as char).is_alphanumeric();
+                if before_ok && after_ok && out.is_char_boundary(s) && out.is_char_boundary(e) {
+                    result.push_str(&out[i..s]);
+                    result.push_str(&format!("<abbr class=\"term\" data-def=\"{}\">{}</abbr>", text::escape_html(&format!("{} — {}", t.term, t.definition)), &out[s..e]));
+                    changed = true;
+                } else {
+                    result.push_str(&out[i..e.min(out.len())]);
+                }
+                i = e;
+                if i >= out.len() {
+                    break;
+                }
+            }
+            if changed {
+                result.push_str(&out[i.min(out.len())..]);
+                return result; // one term per segment keeps markup simple
+            }
+        }
+    }
+    out
+}
+
+pub fn numbering(blocks: &[Block]) -> Vec<usize> {
+    let mut n = 0;
+    blocks
+        .iter()
+        .map(|b| {
+            if b.kind == "numbered" {
+                n += 1;
+                n
+            } else {
+                n = 0;
+                0
+            }
+        })
+        .collect()
+}
+
+/// Indices hidden because a heading above them is collapsed.
+pub fn hidden_by_collapse(blocks: &[Block], collapsed: &[String]) -> Vec<bool> {
+    let mut hidden = vec![false; blocks.len()];
+    let mut level_hiding: Option<u8> = None;
+    for (i, b) in blocks.iter().enumerate() {
+        let lvl = match b.kind.as_str() {
+            "h1" => Some(1),
+            "h2" => Some(2),
+            "h3" => Some(3),
+            _ => None,
+        };
+        if let (Some(l), Some(h)) = (lvl, level_hiding) {
+            if l <= h {
+                level_hiding = None;
+            }
+        }
+        if level_hiding.is_some() {
+            hidden[i] = true;
+            continue;
+        }
+        if let Some(l) = lvl {
+            if collapsed.contains(&b.id) {
+                level_hiding = Some(l);
+            }
+        }
+    }
+    hidden
+}
+
+#[component]
+pub fn BlocksView(blocks: Vec<Block>) -> impl IntoView {
+    let c = ctx();
+    let collapsed = RwSignal::new(Vec::<String>::new());
+    let nums = numbering(&blocks);
+    let blocks2 = blocks.clone();
+    let hidden = Memo::new(move |_| hidden_by_collapse(&blocks2, &collapsed.get()));
+    let terms = c.glossary.get_untracked();
+    view! {
+        <div class="doc read">
+            {blocks.into_iter().enumerate().map(|(i, b)| {
+                let num = nums[i];
+                let id = b.id.clone();
+                let id2 = b.id.clone();
+                let html = highlight_terms(&b.text, &terms);
+                let is_heading = matches!(b.kind.as_str(), "h1" | "h2" | "h3");
+                view! {
+                    <div class=format!("blk blk-{}", b.kind) id=format!("b-{}", b.id) class:hidden=move || hidden.get().get(i).cloned().unwrap_or(false)>
+                        {is_heading.then(|| view! {
+                            <button class="collapse-btn" class:collapsed=move || collapsed.get().contains(&id) on:click=move |_| collapsed.update(|c| if c.contains(&id2) { c.retain(|x| x != &id2) } else { c.push(id2.clone()) })>
+                                <Icon name="chev-down" size=14/>
+                            </button>
+                        })}
+                        {render_static(&b, &html, num)}
+                    </div>
+                }
+            }).collect_view()}
+        </div>
+    }
+}
+
+fn render_static(b: &Block, html: &str, num: usize) -> AnyView {
+    let html = html.to_string();
+    match b.kind.as_str() {
+        "h1" => view! { <h1 inner_html=html></h1> }.into_any(),
+        "h2" => view! { <h2 inner_html=html></h2> }.into_any(),
+        "h3" => view! { <h3 inner_html=html></h3> }.into_any(),
+        "bullet" => view! { <div class="li"><span class="bullet">"•"</span><div inner_html=html></div></div> }.into_any(),
+        "numbered" => view! { <div class="li"><span class="num">{format!("{num}.")}</span><div inner_html=html></div></div> }.into_any(),
+        "todo" => {
+            let checked = b.props["checked"].as_bool().unwrap_or(false);
+            view! { <div class="li todo" class:done=checked><input type="checkbox" checked=checked disabled=true/><div inner_html=html></div></div> }.into_any()
+        }
+        "quote" => view! { <blockquote inner_html=html></blockquote> }.into_any(),
+        "callout" => {
+            let tone = b.props["tone"].as_str().unwrap_or("info").to_string();
+            let emoji = b.props["emoji"].as_str().unwrap_or("💡").to_string();
+            view! { <div class=format!("callout {tone}")><span class="callout-emoji">{emoji}</span><div inner_html=html></div></div> }.into_any()
+        }
+        "code" => view! { <pre class="code"><code>{text::strip_html(&b.text)}</code></pre> }.into_any(),
+        "p" => view! { <p inner_html=html></p> }.into_any(),
+        _ => view! { <BlockWidget block=b.clone() editable=false/> }.into_any(),
+    }
+}
+
+/// Non-text blocks. `editable` enables inline configuration in the editor.
+#[component]
+pub fn BlockWidget(block: Block, editable: bool, #[prop(optional)] on_change: Option<Callback<Block>>) -> impl IntoView {
+    let b = block.clone();
+    match block.kind.as_str() {
+        "divider" => view! { <hr class="divider"/> }.into_any(),
+        "image" => {
+            let src = b.props["media_id"].as_str().map(media_src).or_else(|| b.props["url"].as_str().map(String::from)).unwrap_or_default();
+            let cap = b.props["caption"].as_str().unwrap_or("").to_string();
+            view! { <figure class="media"><img src=src alt=cap.clone() loading="lazy"/>{(!cap.is_empty()).then(|| view! { <figcaption>{cap}</figcaption> })}</figure> }.into_any()
+        }
+        "video" => {
+            let id = b.props["media_id"].as_str().unwrap_or("").to_string();
+            let name = b.props["name"].as_str().unwrap_or("Video message").to_string();
+            let by = b.props["by"].as_str().unwrap_or("").to_string();
+            view! {
+                <figure class="video-card">
+                    <video controls=true preload="metadata" playsinline=true src=media_src(&id)></video>
+                    <figcaption><Icon name="video" size=14/>" "{name}{(!by.is_empty()).then(|| format!(" · {by}"))}</figcaption>
+                </figure>
+            }
+            .into_any()
+        }
+        "embed" => view! { <Embed block=b editable=editable on_change=on_change/> }.into_any(),
+        "chart" => view! { <charts::Chart data=b.props.clone()/> }.into_any(),
+        "flow" => view! { <charts::Flow data=b.props.clone()/> }.into_any(),
+        "task" => {
+            let title = b.props["title"].as_str().unwrap_or("").to_string();
+            let url = b.props["url"].as_str().unwrap_or("").to_string();
+            let integ = b.props["integration"].as_str().unwrap_or("").to_string();
+            view! {
+                <a class="task-chip" href=url target=if b.props["url"].as_str().map(|u| u.starts_with('#')).unwrap_or(false) { "_self" } else { "_blank" }>
+                    <Icon name="check" size=14/><span class="grow">{title}</span><span class="chip xs">{integ}</span>
+                </a>
+            }
+            .into_any()
+        }
+        "macro" => view! { <Macro block=b editable=editable on_change=on_change/> }.into_any(),
+        _ => view! { <div class="muted">{format!("[{}]", block.kind)}</div> }.into_any(),
+    }
+}
+
+fn embed_iframe(url: &str) -> Option<String> {
+    if let Some(id) = url.split("youtube.com/watch?v=").nth(1).map(|s| s.split('&').next().unwrap_or("")).or_else(|| url.split("youtu.be/").nth(1)) {
+        return Some(format!("https://www.youtube-nocookie.com/embed/{id}"));
+    }
+    if url.contains("loom.com/share/") {
+        return Some(url.replace("/share/", "/embed/"));
+    }
+    if url.contains("figma.com/") {
+        return Some(format!("https://www.figma.com/embed?embed_host=codex&url={}", api::enc(url)));
+    }
+    if url.contains("docs.google.com/") || url.contains("vimeo.com/video") || url.contains("codepen.io") {
+        return Some(url.to_string());
+    }
+    None
+}
+
+#[component]
+fn Embed(block: Block, editable: bool, on_change: Option<Callback<Block>>) -> impl IntoView {
+    let url = block.props["url"].as_str().unwrap_or("").to_string();
+    if url.is_empty() {
+        if !editable {
+            return ().into_any();
+        }
+        let input = RwSignal::new(String::new());
+        let b = block.clone();
+        let submit = move || {
+            let u = input.get_untracked().trim().to_string();
+            if u.is_empty() {
+                return;
+            }
+            let mut b = b.clone();
+            let cb = on_change;
+            spawn(async move {
+                b.props = serde_json::json!({ "url": u });
+                if !u.starts_with('#') {
+                    if let Ok(meta) = api::get::<Unfurl>(&format!("/api/unfurl?url={}", api::enc(&u))).await {
+                        b.props = serde_json::to_value(&meta).unwrap_or(b.props.clone());
+                    }
+                }
+                if let Some(cb) = cb {
+                    cb.run(b);
+                }
+                Ok(())
+            });
+        };
+        return view! {
+            <div class="embed-input">
+                <Icon name="link"/>
+                <input class="input" placeholder="Paste a link (YouTube, Loom, Figma, Google Docs, any website…) and press Enter" prop:value=move || input.get()
+                    on:input=move |ev| input.set(event_target_value(&ev)) on:keydown=move |ev| if ev.key() == "Enter" { ev.prevent_default(); submit() }/>
+            </div>
+        }
+        .into_any();
+    }
+    let p = block.props.clone();
+    let title = p["title"].as_str().unwrap_or(&url).to_string();
+    let desc = p["description"].as_str().unwrap_or("").to_string();
+    let image = p["image"].as_str().unwrap_or("").to_string();
+    let site = p["site"].as_str().unwrap_or("").to_string();
+    let iframe = embed_iframe(&url);
+    view! {
+        <div class="embed">
+            {iframe.map(|src| view! { <div class="embed-frame"><iframe src=src allowfullscreen=true referrerpolicy="no-referrer"></iframe></div> })}
+            <a class="unfurl" href=url.clone() target="_blank" rel="noopener">
+                <div class="grow min0">
+                    <div class="unfurl-site">{site}</div>
+                    <div class="unfurl-title">{title}</div>
+                    {(!desc.is_empty()).then(|| view! { <div class="unfurl-desc clamp-2">{desc}</div> })}
+                </div>
+                {(!image.is_empty()).then(|| view! { <img class="unfurl-img" src=image alt=""/> })}
+            </a>
+        </div>
+    }
+    .into_any()
+}
+
+#[component]
+fn Macro(block: Block, editable: bool, on_change: Option<Callback<Block>>) -> impl IntoView {
+    let doc = use_context::<DocCtx>();
+    let kind = block.props["macro"].as_str().unwrap_or("").to_string();
+    match kind.as_str() {
+        "status" => {
+            let value = block.props["value"].as_str().unwrap_or("Status").to_string();
+            let color = block.props["color"].as_str().unwrap_or("gray").to_string();
+            let b = block.clone();
+            let cycle = move |_| {
+                if !editable {
+                    return;
+                }
+                let opts = [("Proposed", "yellow"), ("In progress", "blue"), ("On track", "green"), ("At risk", "orange"), ("Blocked", "red"), ("Accepted", "green"), ("Done", "purple")];
+                let cur = b.props["value"].as_str().unwrap_or("");
+                let i = opts.iter().position(|o| o.0 == cur).map(|i| (i + 1) % opts.len()).unwrap_or(0);
+                let mut nb = b.clone();
+                nb.props = serde_json::json!({"macro": "status", "value": opts[i].0, "color": opts[i].1});
+                if let Some(cb) = on_change {
+                    cb.run(nb);
+                }
+            };
+            view! { <div class="macro-status"><button class=format!("lozenge {color}") class:clickable=editable on:click=cycle title=if editable { "Click to change status" } else { "" }>{value}</button></div> }.into_any()
+        }
+        "children" => {
+            let Some(d) = doc else { return ().into_any() };
+            view! {
+                <div class="macro-children">
+                    {move || {
+                        let kids = d.children.get();
+                        if kids.is_empty() { return view! { <div class="muted sm">"No child pages yet."</div> }.into_any(); }
+                        kids.into_iter().map(|p| view! {
+                            <a class="child-card" href=format!("#/page/{}", p.id)><span>{page_icon(&p)}</span><span class="truncate">{p.title.clone()}</span></a>
+                        }).collect_view().into_any()
+                    }}
+                </div>
+            }
+            .into_any()
+        }
+        "toc" => {
+            let Some(d) = doc else { return ().into_any() };
+            view! {
+                <nav class="macro-toc">
+                    <div class="label-sm">"Contents"</div>
+                    {move || d.blocks.get().into_iter().filter(|b| matches!(b.kind.as_str(), "h1" | "h2" | "h3")).map(|b| {
+                        let id = b.id.clone();
+                        view! { <a class=format!("toc-{}", b.kind) href="javascript:void(0)" on:click=move |_| scroll_to_block(&id)>{text::strip_html(&b.text)}</a> }
+                    }).collect_view()}
+                </nav>
+            }
+            .into_any()
+        }
+        "date" => view! { <span class="lozenge gray">"📅 "{block.props["value"].as_str().unwrap_or("").to_string()}</span> }.into_any(),
+        _ => view! { <div class="muted">"Unknown macro"</div> }.into_any(),
+    }
+}
+
+pub fn scroll_to_block(id: &str) {
+    if let Some(el) = document().get_element_by_id(&format!("b-{id}")) {
+        let opts = web_sys::ScrollIntoViewOptions::new();
+        opts.set_behavior(web_sys::ScrollBehavior::Smooth);
+        opts.set_block(web_sys::ScrollLogicalPosition::Start);
+        el.scroll_into_view_with_scroll_into_view_options(&opts);
+    }
+}
+
+/// Sticky floating table of contents for long documents.
+#[component]
+pub fn FloatingToc(blocks: Signal<Vec<Block>>) -> impl IntoView {
+    let heads = Memo::new(move |_| blocks.get().into_iter().filter(|b| matches!(b.kind.as_str(), "h1" | "h2" | "h3")).map(|b| (b.id, b.kind, text::strip_html(&b.text))).collect::<Vec<_>>());
+    view! {
+        <Show when={move || heads.get().len() >= 2}>
+            <aside class="floating-toc">
+                <div class="label-sm">"On this page"</div>
+                {move || heads.get().into_iter().map(|(id, kind, t)| view! {
+                    <a class=format!("toc-{kind}") href="javascript:void(0)" on:click=move |_| scroll_to_block(&id)>{t}</a>
+                }).collect_view()}
+            </aside>
+        </Show>
+    }
+}
+
+pub fn value_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}

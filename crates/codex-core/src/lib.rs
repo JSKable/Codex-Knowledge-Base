@@ -1,0 +1,661 @@
+//! Shared data model for Codex: used by the server (Axum) and the client (Leptos/WASM).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+pub mod text;
+
+// ---------------------------------------------------------------- identity
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct User {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+    pub handle: String,
+    /// org role: admin | member | guest
+    pub role: String,
+    pub color: String,
+    /// release ring: stable | preview | canary
+    pub ring: String,
+    pub disabled: bool,
+    pub created_at: i64,
+}
+
+impl User {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+    pub fn initials(&self) -> String {
+        self.name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthResponse {
+    pub token: String,
+    pub user: User,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct LoginReq {
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ServerInfo {
+    pub name: String,
+    pub version: String,
+    pub has_users: bool,
+    pub sso_enabled: bool,
+    pub ai_provider: String,
+    pub flags: Vec<String>,
+}
+
+// ---------------------------------------------------------------- spaces & pages
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct Space {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub region: String,
+    pub default_role: String,
+    pub archived: bool,
+    pub created_at: i64,
+    /// caller's effective role: admin | editor | commenter | viewer
+    pub my_role: String,
+    pub page_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct PageMeta {
+    pub id: String,
+    pub space_id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub icon: String,
+    /// page | live | whiteboard | database
+    pub kind: String,
+    /// draft | published
+    pub status: String,
+    pub pos: f64,
+    pub archived: bool,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub updated_by: String,
+    pub version: i64,
+    pub published_at: i64,
+    pub labels: Vec<String>,
+    pub restricted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct Block {
+    pub id: String,
+    pub page_id: String,
+    pub pos: f64,
+    /// p h1 h2 h3 bullet numbered todo quote callout code divider toggle
+    /// image video embed macro chart flow task
+    pub kind: String,
+    /// sanitized inline HTML (b, i, u, s, code, a, mark, br)
+    pub text: String,
+    pub props: Value,
+    /// Lamport-ish timestamp used for last-writer-wins merge
+    pub ts: i64,
+    pub updated_by: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Crumb {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct PageFull {
+    pub meta: PageMeta,
+    pub blocks: Vec<Block>,
+    /// last published snapshot for structured pages
+    pub published: Option<Vec<Block>>,
+    pub can_edit: bool,
+    pub can_comment: bool,
+    pub can_admin: bool,
+    pub starred: bool,
+    pub crumbs: Vec<Crumb>,
+    pub children: Vec<PageMeta>,
+    pub space: Space,
+    pub author_name: String,
+    pub editor_name: String,
+    pub elevated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct NewPage {
+    pub space_id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub kind: String,
+    #[serde(default)]
+    pub template: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Template {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Version {
+    pub id: String,
+    pub page_id: String,
+    pub version: i64,
+    pub title: String,
+    pub message: String,
+    pub created_by: String,
+    pub created_by_name: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DiffSeg {
+    /// same | add | del
+    pub op: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DiffRow {
+    /// same | add | del | mod
+    pub op: String,
+    pub kind: String,
+    pub left: Vec<DiffSeg>,
+    pub right: Vec<DiffSeg>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DiffResult {
+    pub from: i64,
+    pub to: i64,
+    pub title_from: String,
+    pub title_to: String,
+    pub rows: Vec<DiffRow>,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+}
+
+// ---------------------------------------------------------------- comments
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: i64,
+    pub mine: bool,
+    pub names: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct Attachment {
+    pub media_id: String,
+    pub name: String,
+    pub mime: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct Comment {
+    pub id: String,
+    pub page_id: String,
+    pub parent_id: Option<String>,
+    pub block_id: Option<String>,
+    pub quote: String,
+    pub body: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub author_color: String,
+    pub created_at: i64,
+    pub resolved: bool,
+    pub assignee_id: Option<String>,
+    pub assignee_name: Option<String>,
+    pub due: Option<String>,
+    pub done: bool,
+    pub attachments: Vec<Attachment>,
+    pub reactions: Vec<Reaction>,
+    pub page_title: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct NewComment {
+    pub parent_id: Option<String>,
+    pub block_id: Option<String>,
+    #[serde(default)]
+    pub quote: String,
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub assignee_id: Option<String>,
+    #[serde(default)]
+    pub due: Option<String>,
+}
+
+// ---------------------------------------------------------------- whiteboards
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct WbElement {
+    pub id: String,
+    pub page_id: String,
+    /// sticky rect ellipse diamond text arrow sticker pen video frame
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub text: String,
+    pub color: String,
+    pub props: Value,
+    pub z: f64,
+    pub ts: i64,
+}
+
+// ---------------------------------------------------------------- databases
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct DbProp {
+    pub id: String,
+    pub db_id: String,
+    pub name: String,
+    /// title text number select multi checkbox date person url relation ai_summary
+    pub kind: String,
+    /// select: {"options":[{"name","color"}]}; relation: {"target": db_id, "reverse": prop_id}
+    pub options: Value,
+    pub pos: f64,
+    pub restricted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct DbRow {
+    pub id: String,
+    pub db_id: String,
+    pub values: serde_json::Map<String, Value>,
+    pub pos: f64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct DbData {
+    pub props: Vec<DbProp>,
+    pub rows: Vec<DbRow>,
+    /// row id -> title for rows referenced by relation properties
+    pub titles: HashMap<String, String>,
+    pub default_view: String,
+}
+
+// ---------------------------------------------------------------- media
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Media {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub region: String,
+    pub created_at: i64,
+}
+
+// ---------------------------------------------------------------- discovery
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SearchHit {
+    pub page_id: String,
+    pub title: String,
+    pub kind: String,
+    pub space_name: String,
+    pub snippet: String,
+    pub score: f64,
+    /// page | row | attachment | comment
+    pub source: String,
+    pub labels: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Activity {
+    pub page_id: String,
+    pub title: String,
+    pub kind: String,
+    pub space_name: String,
+    pub who: String,
+    pub action: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Announcement {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    /// info | notice | critical
+    pub severity: String,
+    pub author_name: String,
+    pub created_at: i64,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Notification {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub link: String,
+    pub created_at: i64,
+    pub read: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct HomeData {
+    pub drafts: Vec<PageMeta>,
+    pub starred: Vec<PageMeta>,
+    pub recent: Vec<PageMeta>,
+    pub feed: Vec<Activity>,
+    pub followups: Vec<Comment>,
+    pub announcements: Vec<Announcement>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct PortalData {
+    pub announcements: Vec<Announcement>,
+    pub spaces: Vec<Space>,
+    pub popular: Vec<(PageMeta, i64)>,
+    pub new_pages: Vec<PageMeta>,
+}
+
+// ---------------------------------------------------------------- analytics
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct PageStats {
+    pub views: i64,
+    pub unique_viewers: i64,
+    pub comments: i64,
+    pub reactions: i64,
+    pub versions: i64,
+    pub daily: Vec<(String, i64)>,
+    pub viewers: Vec<(String, i64)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SpaceStats {
+    pub space_id: String,
+    pub name: String,
+    pub icon: String,
+    pub pages: i64,
+    pub created_30d: i64,
+    pub views_30d: i64,
+    pub unique_30d: i64,
+    pub comments_30d: i64,
+    pub archived_30d: i64,
+    pub archived_total: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct OrgStats {
+    pub users: i64,
+    pub active_7d: i64,
+    pub pages: i64,
+    pub views_30d: i64,
+    pub daily_views: Vec<(String, i64)>,
+    pub daily_active: Vec<(String, i64)>,
+    pub daily_edits: Vec<(String, i64)>,
+    pub spaces: Vec<SpaceStats>,
+    pub top_pages: Vec<(String, String, i64)>,
+}
+
+// ---------------------------------------------------------------- AI
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AiReq {
+    /// ask | summarize | draft | improve | continue | chart | flow | define | agent
+    pub op: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub page_id: Option<String>,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AiSource {
+    pub page_id: String,
+    pub title: String,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AiResp {
+    pub text: String,
+    pub sources: Vec<AiSource>,
+    pub provider: String,
+    /// structured payload for chart/flow ops
+    pub data: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct GlossaryTerm {
+    pub id: String,
+    pub term: String,
+    pub definition: String,
+    pub aliases: Vec<String>,
+}
+
+// ---------------------------------------------------------------- automation
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct RuleCondition {
+    /// space | label | title_contains | kind | stale_days | status
+    pub field: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct RuleAction {
+    /// notify | add_label | remove_label | archive | publish | webhook | move
+    pub kind: String,
+    /// notify: "author" | "admins" | "@handle"; add_label: label; webhook: url; move: space id
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// page_created | page_updated | page_published | comment_added | label_added | row_created | schedule
+    pub trigger: String,
+    pub conditions: Vec<RuleCondition>,
+    pub actions: Vec<RuleAction>,
+    pub source_text: String,
+    pub created_at: i64,
+    pub last_run: i64,
+    pub run_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct RuleRun {
+    pub id: String,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub at: i64,
+    pub affected: i64,
+    pub status: String,
+    pub detail: String,
+}
+
+// ---------------------------------------------------------------- sharing & governance
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ShareLink {
+    pub token: String,
+    pub page_id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub include_children: bool,
+    pub views: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Restriction {
+    pub user_id: String,
+    pub name: String,
+    pub can_edit: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct SpaceMember {
+    pub user_id: String,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+    pub ip: String,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AuditVerify {
+    pub ok: bool,
+    pub entries: i64,
+    pub first_bad: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Elevation {
+    pub id: String,
+    pub user_name: String,
+    pub page_id: String,
+    pub page_title: String,
+    pub justification: String,
+    pub granted_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct OrgSettings {
+    pub org_name: String,
+    pub ip_allowlist: Vec<String>,
+    pub regions: Vec<String>,
+    pub default_region: String,
+    pub oidc_issuer: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret: String,
+    pub sso_enforced: bool,
+    pub scim_enabled: bool,
+    pub public_links_enabled: bool,
+    pub public_link_max_days: i64,
+    pub guest_access_enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Integration {
+    pub id: String,
+    pub name: String,
+    /// webhook | jira | linear | github | slack
+    pub kind: String,
+    pub url: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct TaskLink {
+    pub id: String,
+    pub page_id: String,
+    pub quote: String,
+    pub title: String,
+    pub integration: String,
+    pub external_url: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ApiToken {
+    pub token: String,
+    pub name: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Unfurl {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    pub image: String,
+    pub site: String,
+}
+
+// ---------------------------------------------------------------- realtime
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Peer {
+    pub cid: String,
+    pub user_id: String,
+    pub name: String,
+    pub color: String,
+    pub block: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+/// Messages exchanged over `/ws/:page_id`. Client → server and server → client share the type;
+/// the server stamps `from` (connection id) when relaying.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum WsMsg {
+    Welcome { cid: String, peers: Vec<Peer> },
+    Join { peer: Peer },
+    Leave { cid: String },
+    Presence { #[serde(default)] from: String, block: Option<String>, x: Option<f64>, y: Option<f64> },
+    Block { #[serde(default)] from: String, block: Block },
+    BlockDel { #[serde(default)] from: String, id: String },
+    Title { #[serde(default)] from: String, title: String },
+    El { #[serde(default)] from: String, el: WbElement },
+    ElDel { #[serde(default)] from: String, id: String },
+    Burst { #[serde(default)] from: String, emoji: String, x: f64, y: f64 },
+    DbChanged { #[serde(default)] from: String },
+    CommentsChanged { #[serde(default)] from: String },
+    Reload { #[serde(default)] from: String },
+}
+
+pub const PRESENCE_COLORS: [&str; 10] = [
+    "#7c5cff", "#ff5c8a", "#14b8a6", "#f59e0b", "#3b82f6", "#ef4444", "#22c55e", "#a855f7", "#ec4899", "#0ea5e9",
+];
+
+pub const STICKY_COLORS: [&str; 6] = ["#fde68a", "#fbcfe8", "#bfdbfe", "#bbf7d0", "#ddd6fe", "#fed7aa"];
+
+pub const MAX_BATCH: usize = 1500;

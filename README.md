@@ -1,0 +1,160 @@
+# Codex
+
+A collaborative knowledge platform written in Rust: structured pages, live docs, whiteboards,
+relational databases, video messages, comments and AI in one workspace. It runs as a hosted web app
+and as a native app for macOS, Windows, Linux, Android and iOS.
+
+![Editing a page](docs/screenshots/06-page-edit.png)
+
+| | |
+|---|---|
+| ![Home](docs/screenshots/02-home.png) | ![Whiteboard with a live collaborator](docs/screenshots/21-wb-grace.png) |
+| ![Database table](docs/screenshots/23-db-table.png) | ![Kanban board](docs/screenshots/24-db-board.png) |
+| ![Version diff](docs/screenshots/09-history.png) | ![AI answers with sources](docs/screenshots/10-ai.png) |
+
+## Architecture
+
+The whole stack is Rust, organized as a Cargo workspace:
+
+| Crate | What it is |
+|---|---|
+| `crates/codex-core` | Shared types (pages, blocks, whiteboard elements, database rows, realtime messages), used by server and client |
+| `crates/codex-server` | Axum REST + WebSocket server on SQLite (FTS5 search, WAL). Library (`codex_server::spawn`) and binary |
+| `crates/codex-web` | Leptos client compiled to WebAssembly with Trunk. The same UI serves browsers and the native apps |
+| `crates/codex-desktop` | Tauri 2 shell for macOS, Windows, Linux, Android and iOS that embeds the full server |
+
+**Hosted:** a single `codex-server` binary serves the web client, the API and WebSockets.
+
+**Native:** the app starts a private Codex server on `127.0.0.1` with its data in the app data
+directory, so it works offline as a personal workspace. Under **Settings → Server** you can point it
+at a hosted team server instead.
+
+## Features
+
+### Content
+- **Pages** made of blocks: headings, lists, to-dos, toggles, quotes, callouts, code, tables, dividers, images, video, embeds, charts and diagrams. Includes a slash menu, markdown shortcuts, drag-and-drop reordering and a floating format toolbar.
+- **Draft → publish workflow** with **version history**: side-by-side diff between any two versions (or the draft), restore, archive, and move.
+- **Live docs** are always-live, co-edited documents. They convert to and from structured pages in both directions.
+- **Whiteboards**: stickies, shapes, text, connectors, pen, stickers, frames, images and video, with pan/zoom, live cursors and emoji reactions. A sticky converts into a task in an external tracker.
+- **Databases**:
+  - Table, board (kanban) and cards views.
+  - Property types: text, number, select, multi-select, person, date, checkbox, URL, **relation** and **AI summary**.
+  - Sort, filter, a row detail drawer, per-property restrictions, and a read API (`GET /api/v1/databases/{id}/rows`).
+- **Video messages**: record screen, camera, or screen with a camera bubble, right in the browser. Insert them into pages or comments.
+- **Templates**, page tree, child pages, starring, labels, and Markdown export.
+
+### Collaboration
+- **Real-time co-editing** over WebSockets with presence avatars, per-block cursors and live whiteboard cursors. Conflicts resolve per block or element with last-writer-wins.
+- **Unified comments**: page-level and inline (anchored to text) threads, replies, resolve, reactions, @mentions, attachments, follow-up assignments with due dates, and filters.
+- **Notifications** for mentions, replies, assignments, shares and watched pages.
+- **Spaces** with roles (admin / editor / commenter / viewer) and default access, **page restrictions** inherited by the subtree, **guests**, and **public links** with expiry, child-page inclusion, view counts and revocation.
+- **Semantic search**: SQLite FTS5 ranking plus synonym/stem expansion, with a ⌘K palette.
+- **Home dashboard** (recent, starred, assigned, activity, announcements) and a **portal** of spaces.
+- **Analytics**: per-page views and readers, plus organization-wide activity, active users, top pages and space health.
+- **Cross-tool**:
+  - Create tasks in another tool from a text selection, a sticky or a page. Each tracker you add is an outgoing webhook that receives `{title, description, source, requested_by}`: point it at your tracker's inbound endpoint or at an automation bridge such as Zapier or n8n. There are no native Jira, Linear or GitHub API clients.
+  - URL **unfurls**, and embeds for YouTube, Loom, Figma and others.
+  - An iframe **embed** code for any page that respects permissions.
+
+### AI
+- **Q&A over your workspace** with cited sources. It only retrieves pages the asking user can read.
+- A **research agent** (multi-step retrieval) that is gated to the preview/canary release rings.
+- **Drafting** a new page, plus **summaries** of pages and database rows.
+- **Improve writing**, a **glossary** with AI-suggested definitions, **text → chart** and **text → flow diagram**.
+- **Plain-language automation rules**, e.g. "when a page is labeled incident, notify the owner".
+- **Providers:** with `ANTHROPIC_API_KEY` set, AI features use Claude. Without a key, a built-in local engine (extractive retrieval, summarization and heuristics) keeps every AI feature working offline, with lower quality.
+
+### Automation
+- Event triggers: page created, updated or published; label added; comment added; database row changed. Scheduled sweeps cover all pages.
+- Conditions on space, label, kind, title and staleness. Actions: label, notify, archive, move, comment, create a task, AI summary, webhook.
+- Each run processes at most **1,500 items**. The rest continue on the next sweep, and every run is logged.
+
+### Enterprise and security
+- **Tamper-evident audit log**: every entry is hash-chained to the previous one. Admins can verify integrity in one click and export CSV.
+- **Granular permissions**: org roles (admin / member / guest), space roles, page restrictions and database property restrictions.
+- **Break-glass access**: an admin can open a restricted page only by giving a justification. That access is time-boxed, audited, and **alerts the page author**.
+- **SSO via OpenID Connect** (Okta, Entra ID, Google and others), with optional enforcement.
+- **SCIM 2.0** user provisioning at `/scim/v2/Users`, using a rotatable bearer token.
+- **IP allowlist** (CIDR), **data residency** (region per space; media stored per region), and organization-wide sharing policy toggles.
+- **Release rings** (stable / preview / canary) per user, gating preview features.
+- Passwords are hashed with Argon2. API tokens are personal and revocable.
+
+> **SAML is not built in.** Single sign-on uses OpenID Connect, which every major IdP that supports SAML also supports. If you need SAML specifically, put a SAML→OIDC bridge such as Keycloak or Dex in front of Codex.
+
+## Running
+
+### Hosted (Docker)
+
+```sh
+docker build -t codex .
+docker run -p 8080:8080 -v codex-data:/data -e ANTHROPIC_API_KEY=... codex
+```
+
+Then open http://localhost:8080. The first account you register becomes the organization admin, and a demo workspace is seeded.
+
+### From source
+
+Requirements: Rust (stable), the `wasm32-unknown-unknown` target and [Trunk](https://trunkrs.dev).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked
+
+# build the web client, then run the server, which serves it
+(cd crates/codex-web && trunk build --release)
+CODEX_WEB_DIR=crates/codex-web/dist cargo run --release -p codex-server
+```
+
+For a single self-contained binary with the client baked in, build with
+`cargo build --release -p codex-server --features embed-web`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CODEX_BIND` / `PORT` | `0.0.0.0:8080` | Listen address |
+| `CODEX_DATA_DIR` | `./data` | SQLite database and uploaded media |
+| `CODEX_WEB_DIR` | auto | Directory of the built web client |
+| `CODEX_PUBLIC_URL` | `http://localhost:<port>` | External URL, used for links and SSO redirects |
+| `ANTHROPIC_API_KEY` | unset | Enables Claude for AI features |
+| `CODEX_AI_MODEL` | built-in default | Override the Claude model |
+| `CODEX_TRUST_PROXY` | unset | Trust `X-Forwarded-For` (needed for the IP allowlist behind a proxy) |
+| `CODEX_NO_SEED` | unset | Skip the demo workspace |
+
+### Native apps (Tauri 2)
+
+```sh
+cargo install tauri-cli --version "^2" --locked
+cd crates/codex-desktop
+
+cargo tauri dev                     # desktop, hot reload
+cargo tauri build                   # installers for the current OS (.dmg/.app, .msi/.exe, .deb/.rpm/.AppImage)
+
+cargo tauri android init && cargo tauri android build    # needs the Android SDK + NDK
+cargo tauri ios init && cargo tauri ios build            # needs macOS + Xcode + an Apple team
+```
+
+On Linux, install `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev` first.
+
+The **Release** GitHub Actions workflow builds all of these: macOS (Apple Silicon and Intel), Windows, Linux, an Android APK/AAB, an iOS simulator build, and the server container. Run it manually, or push a `v*` tag to create a draft release.
+
+Signing is not configured. Store releases (App Store, Play Store, notarized macOS, signed Windows) need your own certificates, added as repository secrets.
+
+## Testing
+
+```sh
+cargo test -p codex-core -p codex-server
+```
+
+`tests/e2e/` holds the Playwright scripts used to drive the app end to end:
+- `e2e.js`: registration, pages, comments, history, AI, admin.
+- `e2e2.js`: two users co-editing live docs and whiteboards, databases, sharing and public links.
+- `load.js`: whiteboard load test.
+
+Whiteboard scale was measured with `load.js` against a release build. 200 concurrent collaborators each moved a cursor at 10 Hz and edited a sticky every 2 s:
+- All 200 stayed connected, at about 400k messages/s fanned out.
+- Edit latency to every peer: p50 24 ms, p95 75 ms, p99 102 ms.
+
+A client that falls behind is told to resync from the server rather than silently missing updates.
+
+## License
+
+MIT

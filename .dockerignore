@@ -1,0 +1,5 @@
+target
+**/dist
+data
+.git
+crates/codex-desktop/gen

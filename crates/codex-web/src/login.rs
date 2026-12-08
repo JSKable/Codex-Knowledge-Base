@@ -1,0 +1,107 @@
+use crate::{api, icons::Icon, state::*};
+use codex_core::*;
+use leptos::prelude::*;
+
+#[component]
+pub fn Login() -> impl IntoView {
+    let c = ctx();
+    let has_users = c.info.get_untracked().has_users;
+    let mode = RwSignal::new(if has_users { "login" } else { "register" });
+    let email = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let name = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(
+        current_hash().split("error=").nth(1).map(|e| js_sys::decode_uri_component(e).ok().and_then(|s| s.as_string()).unwrap_or_default()),
+    );
+    let server = RwSignal::new(api::base());
+    let show_server = RwSignal::new(false);
+
+    let submit = move || {
+        busy.set(true);
+        error.set(None);
+        let req = LoginReq { email: email.get_untracked(), password: password.get_untracked(), name: Some(name.get_untracked()) };
+        let path = if mode.get_untracked() == "login" { "/api/auth/login" } else { "/api/auth/register" };
+        leptos::task::spawn_local(async move {
+            match api::post::<_, AuthResponse>(path, &req).await {
+                Ok(r) => {
+                    api::set_token(Some(&r.token));
+                    crate::load_session(c).await;
+                    navigate("/");
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            busy.set(false);
+        });
+    };
+    let save_server = move |_| {
+        let s = server.get_untracked().trim().trim_end_matches('/').to_string();
+        api::store_set("codex.server", &s);
+        api::set_base(&s);
+        leptos::task::spawn_local(async move {
+            match api::get::<ServerInfo>("/api/info").await {
+                Ok(i) => {
+                    let has = i.has_users;
+                    c.info.set(i);
+                    mode.set(if has { "login" } else { "register" });
+                    c.ok("Connected");
+                }
+                Err(e) => c.err(format!("Couldn't reach server: {e}")),
+            }
+        });
+    };
+
+    view! {
+        <div class="login-page">
+            <div class="login-glow"></div>
+            <div class="login-card">
+                <div class="login-brand">
+                    <div class="logo-mark big">"C"</div>
+                    <h1>"Codex"</h1>
+                    <p class="muted">"Docs, live notes, whiteboards, databases and video — one connected workspace."</p>
+                </div>
+                <Show when=move || mode.get() == "register" && !c.info.get().has_users>
+                    <div class="callout info">"👋 You're the first one here — this account becomes the workspace administrator. A demo workspace is ready for you."</div>
+                </Show>
+                <form class="form" on:submit=move |ev| { ev.prevent_default(); submit(); }>
+                    <Show when=move || mode.get() == "register">
+                        <label class="field"><span>"Full name"</span>
+                            <input class="input" autocomplete="name" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) placeholder="Ada Lovelace"/>
+                        </label>
+                    </Show>
+                    <label class="field"><span>"Work email"</span>
+                        <input class="input" type="email" autocomplete="email" required prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) placeholder="you@company.com"/>
+                    </label>
+                    <label class="field"><span>"Password"</span>
+                        <input class="input" type="password" required minlength="8" autocomplete=move || if mode.get() == "login" { "current-password" } else { "new-password" }
+                            prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) placeholder="At least 8 characters"/>
+                    </label>
+                    {move || error.get().filter(|e| !e.is_empty()).map(|e| view! { <div class="form-error">{e}</div> })}
+                    <button class="btn primary block lg" type="submit" disabled=move || busy.get()>
+                        {move || if busy.get() { "Please wait…" } else if mode.get() == "login" { "Sign in" } else { "Create account" }}
+                    </button>
+                </form>
+                <Show when=move || c.info.get().sso_enabled>
+                    <div class="divider-text"><span>"or"</span></div>
+                    <a class="btn block" href=move || api::url("/api/auth/sso/start")><Icon name="key"/>"Continue with SSO"</a>
+                </Show>
+                <div class="login-switch">
+                    {move || if mode.get() == "login" {
+                        view! { <span>"New here? "<a href="javascript:void(0)" on:click=move |_| mode.set("register")>"Create an account"</a></span> }.into_any()
+                    } else {
+                        view! { <span>"Have an account? "<a href="javascript:void(0)" on:click=move |_| mode.set("login")>"Sign in"</a></span> }.into_any()
+                    }}
+                </div>
+                <div class="server-config">
+                    <button class="link-btn" on:click=move |_| show_server.update(|s| *s = !*s)><Icon name="globe" size=13/>" Server: "{move || { let b = server.get(); if b.is_empty() { "this site".to_string() } else { b } }}</button>
+                    <Show when=move || show_server.get()>
+                        <div class="row gap">
+                            <input class="input sm" placeholder="https://codex.yourcompany.com" prop:value=move || server.get() on:input=move |ev| server.set(event_target_value(&ev))/>
+                            <button class="btn sm" on:click=save_server>"Connect"</button>
+                        </div>
+                    </Show>
+                </div>
+            </div>
+        </div>
+    }
+}

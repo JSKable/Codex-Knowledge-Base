@@ -1,0 +1,7 @@
+/target
+/data
+**/dist
+crates/codex-desktop/gen
+*.db
+*.db-*
+.DS_Store

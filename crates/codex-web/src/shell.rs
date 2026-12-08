@@ -1,0 +1,417 @@
+use crate::{api, icons::Icon, state::*};
+use codex_core::*;
+use leptos::prelude::*;
+
+#[component]
+pub fn Shell() -> impl IntoView {
+    let c = ctx();
+    view! {
+        <div class="app" class:sidebar-collapsed=move || !c.sidebar_open.get()>
+            <Sidebar/>
+            <div class="main">
+                <Topbar/>
+                <main class="content">
+                    {move || match c.route.get() {
+                        Route::Home => view! { <crate::home::Home/> }.into_any(),
+                        Route::Portal => view! { <crate::home::Portal/> }.into_any(),
+                        Route::Space(id) => view! { <crate::space::SpaceView id=id/> }.into_any(),
+                        Route::Page { id, comment, row } => view! { <crate::page::PageView id=id comment=comment row=row/> }.into_any(),
+                        Route::Search(q) => view! { <crate::palette::SearchPage q=q/> }.into_any(),
+                        Route::Ai(q) => view! { <crate::ai_panel::AiPage q=q/> }.into_any(),
+                        Route::Analytics => view! { <crate::analytics::OrgAnalytics/> }.into_any(),
+                        Route::Automations => view! { <crate::automations::Automations/> }.into_any(),
+                        Route::Admin(tab) => view! { <crate::admin::Admin tab=tab/> }.into_any(),
+                        Route::Glossary => view! { <crate::glossary::Glossary/> }.into_any(),
+                        Route::Settings => view! { <crate::settings::Settings/> }.into_any(),
+                        _ => view! { <crate::home::Home/> }.into_any(),
+                    }}
+                </main>
+            </div>
+            <Show when=move || c.palette.get()>
+                <crate::palette::Palette/>
+            </Show>
+            <Show when=move || c.new_page.get().is_some()>
+                <NewPageModal/>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn NavItem(#[prop(into)] href: String, #[prop(into)] icon: String, #[prop(into)] label: String, active: Signal<bool>) -> impl IntoView {
+    view! {
+        <a class="nav-item" class:active=move || active.get() href=href>
+            <Icon name=icon/>
+            <span>{label}</span>
+        </a>
+    }
+}
+
+#[component]
+pub fn Sidebar() -> impl IntoView {
+    let c = ctx();
+    let is = move |f: fn(&Route) -> bool| Signal::derive(move || f(&c.route.get()));
+    let is_admin = move || c.user.get().map(|u| u.is_admin()).unwrap_or(false);
+    view! {
+        <aside class="sidebar">
+            <div class="sidebar-head">
+                <a href="#/" class="brand">
+                    <div class="logo-mark">"C"</div>
+                    <div class="brand-text">
+                        <div class="brand-name">"Codex"</div>
+                        <div class="brand-org">{move || c.info.get().name}</div>
+                    </div>
+                </a>
+                <button class="icon-btn ghost" title="Collapse sidebar" on:click=move |_| c.sidebar_open.set(false)><Icon name="menu"/></button>
+            </div>
+            <button class="search-trigger" on:click=move |_| c.palette.set(true)>
+                <Icon name="search"/><span>"Search or ask…"</span><kbd>"⌘K"</kbd>
+            </button>
+            <nav class="nav">
+                <NavItem href="#/" icon="home" label="Home" active=is(|r| matches!(r, Route::Home))/>
+                <NavItem href="#/portal" icon="grid" label="Portal" active=is(|r| matches!(r, Route::Portal))/>
+                <NavItem href="#/ai" icon="sparkles" label="Ask AI" active=is(|r| matches!(r, Route::Ai(_)))/>
+                <NavItem href="#/glossary" icon="book" label="Glossary" active=is(|r| matches!(r, Route::Glossary))/>
+                <Show when=is_admin>
+                    <NavItem href="#/analytics" icon="chart" label="Analytics" active=is(|r| matches!(r, Route::Analytics))/>
+                    <NavItem href="#/automations" icon="zap" label="Automations" active=is(|r| matches!(r, Route::Automations))/>
+                    <NavItem href="#/admin" icon="shield" label="Admin" active=is(|r| matches!(r, Route::Admin(_)))/>
+                </Show>
+            </nav>
+            <div class="sidebar-section">
+                <span>"Spaces"</span>
+                <Show when=move || c.user.get().map(|u| u.role != "guest").unwrap_or(false)>
+                    <button class="icon-btn ghost sm" title="New space" on:click=move |_| new_space()><Icon name="plus" size=14/></button>
+                </Show>
+            </div>
+            <div class="spaces">
+                <For each=move || c.spaces.get() key=|s| (s.id.clone(), s.name.clone(), s.icon.clone()) let:s>
+                    <SpaceTree space=s/>
+                </For>
+            </div>
+        </aside>
+        <Show when=move || !c.sidebar_open.get()>
+            <button class="sidebar-reopen icon-btn" on:click=move |_| c.sidebar_open.set(true)><Icon name="menu"/></button>
+        </Show>
+    }
+}
+
+fn new_space() {
+    let c = ctx();
+    let Some(name) = prompt("Name your new space", "") else { return };
+    if name.trim().is_empty() {
+        return;
+    }
+    spawn(async move {
+        let s: Space = api::post("/api/spaces", &serde_json::json!({ "name": name })).await?;
+        c.refresh_spaces();
+        navigate(&format!("/space/{}", s.id));
+        Ok(())
+    });
+}
+
+#[component]
+fn SpaceTree(space: Space) -> impl IntoView {
+    let c = ctx();
+    let sid = space.id.clone();
+    let open = RwSignal::new(api::store_get(&format!("codex.open.{sid}")).map(|v| v == "1").unwrap_or(true));
+    let pages = RwSignal::new(Vec::<PageMeta>::new());
+    let sid2 = sid.clone();
+    Effect::new(move |_| {
+        c.tree_rev.track();
+        let sid = sid2.clone();
+        leptos::task::spawn_local(async move {
+            if let Ok(p) = api::get::<Vec<PageMeta>>(&format!("/api/spaces/{sid}/tree")).await {
+                pages.set(p);
+            }
+        });
+    });
+    let sid3 = sid.clone();
+    let toggle = move |_| {
+        open.update(|o| *o = !*o);
+        api::store_set(&format!("codex.open.{sid3}"), if open.get_untracked() { "1" } else { "0" });
+    };
+    let can_create = space.my_role == "admin" || space.my_role == "editor";
+    let sid4 = sid.clone();
+    let sid5 = sid.clone();
+    let active = move || matches!(c.route.get(), Route::Space(ref x) if *x == sid5);
+    view! {
+        <div class="space">
+            <div class="space-row" class:active=active>
+                <button class="twisty" on:click=toggle>
+                    <span class="chev" class:open=move || open.get()><Icon name="chev-right" size=12/></span>
+                </button>
+                <a class="space-link" href=format!("#/space/{}", sid)>
+                    <span class="space-icon">{space.icon.clone()}</span>
+                    <span class="truncate">{space.name.clone()}</span>
+                </a>
+                {can_create.then(|| view! {
+                    <button class="icon-btn ghost sm row-action" title="New page" on:click=move |_| c.new_page.set(Some((sid4.clone(), None)))>
+                        <Icon name="plus" size=14/>
+                    </button>
+                })}
+            </div>
+            <Show when=move || open.get()>
+                <div class="tree">
+                    {move || {
+                        let all = pages.get();
+                        tree_nodes(all, None, 0, can_create)
+                    }}
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+fn tree_nodes(all: Vec<PageMeta>, parent: Option<String>, depth: usize, can_create: bool) -> AnyView {
+    let kids: Vec<PageMeta> = all.iter().filter(|p| p.parent_id == parent).cloned().collect();
+    if kids.is_empty() {
+        return ().into_any();
+    }
+    kids.into_iter()
+        .map(|p| view! { <TreeNode page=p all=all.clone() depth=depth can_create=can_create/> })
+        .collect_view()
+        .into_any()
+}
+
+#[component]
+fn TreeNode(page: PageMeta, all: Vec<PageMeta>, depth: usize, can_create: bool) -> impl IntoView {
+    let c = ctx();
+    let id = page.id.clone();
+    let has_kids = all.iter().any(|p| p.parent_id.as_deref() == Some(&id));
+    let key = format!("codex.open.{id}");
+    let open = RwSignal::new(api::store_get(&key).map(|v| v == "1").unwrap_or(depth == 0));
+    let id2 = id.clone();
+    let active = move || matches!(c.route.get(), Route::Page { id: ref x, .. } if *x == id2);
+    let drag_over = RwSignal::new(false);
+    let id_drag = id.clone();
+    let id_drop = id.clone();
+    let space_id = page.space_id.clone();
+    let id_new = id.clone();
+    let all2 = all.clone();
+    let id_kids = id.clone();
+    view! {
+        <div class="tree-node">
+            <div class="tree-row" class:active=active class:drag-over=move || drag_over.get()
+                style=format!("padding-left:{}px", 8 + depth * 14)
+                draggable="true"
+                on:dragstart=move |ev| {
+                    if let Some(dt) = ev.data_transfer() { let _ = dt.set_data("text/codex-page", &id_drag); }
+                }
+                on:dragover=move |ev| { ev.prevent_default(); drag_over.set(true); }
+                on:dragleave=move |_| drag_over.set(false)
+                on:drop=move |ev| {
+                    ev.prevent_default();
+                    drag_over.set(false);
+                    let Some(src) = ev.data_transfer().and_then(|dt| dt.get_data("text/codex-page").ok()) else { return };
+                    if src.is_empty() || src == id_drop { return; }
+                    let target = id_drop.clone();
+                    spawn(async move {
+                        let _: PageMeta = api::put(&format!("/api/pages/{src}"), &serde_json::json!({ "parent_id": target })).await?;
+                        ctx().tree_rev.update(|v| *v += 1);
+                        ctx().ok("Page moved");
+                        Ok(())
+                    });
+                }
+            >
+                <button class="twisty" on:click=move |_| { open.update(|o| *o = !*o); api::store_set(&key, if open.get_untracked() { "1" } else { "0" }); }>
+                    {has_kids.then(|| view! { <span class="chev" class:open=move || open.get()><Icon name="chev-right" size=12/></span> })}
+                </button>
+                <a class="tree-link" href=format!("#/page/{}", id)>
+                    <span class="page-icon">{page_icon(&page)}</span>
+                    <span class="truncate">{page.title.clone()}</span>
+                    {page.restricted.then(|| view! { <span class="lock" title="Restricted"><Icon name="lock" size=11/></span> })}
+                </a>
+                {can_create.then(|| view! {
+                    <button class="icon-btn ghost sm row-action" title="Add child page" on:click=move |_| c.new_page.set(Some((space_id.clone(), Some(id_new.clone()))))>
+                        <Icon name="plus" size=13/>
+                    </button>
+                })}
+            </div>
+            <Show when=move || open.get() && has_kids>
+                {tree_nodes(all2.clone(), Some(id_kids.clone()), depth + 1, can_create)}
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+pub fn Topbar() -> impl IntoView {
+    let c = ctx();
+    let notif_open = RwSignal::new(false);
+    let menu_open = RwSignal::new(false);
+    let notifs = RwSignal::new(Vec::<Notification>::new());
+    let load_notifs = move || {
+        leptos::task::spawn_local(async move {
+            if let Ok(n) = api::get::<Vec<Notification>>("/api/notifications").await {
+                c.unread.set(n.iter().filter(|n| !n.read).count());
+                notifs.set(n);
+            }
+        });
+    };
+    load_notifs();
+    let open_notifs = move |_| {
+        notif_open.update(|o| *o = !*o);
+        menu_open.set(false);
+        if notif_open.get_untracked() {
+            load_notifs();
+            leptos::task::spawn_local(async move {
+                let _: Result<serde_json::Value, _> = api::post("/api/notifications/read", &()).await;
+                c.unread.set(0);
+            });
+        }
+    };
+    let logout = move |_| {
+        leptos::task::spawn_local(async move {
+            let _: Result<serde_json::Value, _> = api::post("/api/auth/logout", &()).await;
+            api::set_token(None);
+            c.user.set(None);
+            navigate("/");
+        });
+    };
+    view! {
+        <header class="topbar">
+            <div class="topbar-left">
+                <button class="icon-btn ghost mobile-only" on:click=move |_| c.sidebar_open.update(|o| *o = !*o)><Icon name="menu"/></button>
+            </div>
+            <div class="topbar-right">
+                <button class="btn ghost sm ai-btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/><span>"Ask AI"</span></button>
+                <button class="icon-btn ghost" title="Toggle theme" on:click=move |_| c.theme.update(|t| *t = if t == "dark" { "light".into() } else { "dark".into() })>
+                    {move || if c.theme.get() == "dark" { view! { <Icon name="sun"/> }.into_any() } else { view! { <Icon name="moon"/> }.into_any() }}
+                </button>
+                <div class="pop-anchor">
+                    <button class="icon-btn ghost" title="Notifications" on:click=open_notifs>
+                        <Icon name="bell"/>
+                        <Show when=move || { c.unread.get() > 0 }>
+                            <span class="badge">{move || c.unread.get()}</span>
+                        </Show>
+                    </button>
+                    <Show when=move || notif_open.get()>
+                        <div class="backdrop-clear" on:click=move |_| notif_open.set(false)></div>
+                        <div class="popover notif-pop">
+                            <div class="popover-head">"Notifications"</div>
+                            <div class="notif-list">
+                                {move || {
+                                    let list = notifs.get();
+                                    if list.is_empty() {
+                                        return view! { <div class="empty sm">"You're all caught up ✨"</div> }.into_any();
+                                    }
+                                    list.into_iter().map(|n| {
+                                        let link = n.link.clone();
+                                        view! {
+                                            <a class="notif" class:unread=!n.read href=link on:click=move |_| notif_open.set(false)>
+                                                <div class="notif-title">{n.title.clone()}</div>
+                                                {(!n.body.is_empty()).then(|| view! { <div class="notif-body">{n.body.chars().take(140).collect::<String>()}</div> })}
+                                                <div class="notif-time">{ago(n.created_at)}</div>
+                                            </a>
+                                        }
+                                    }).collect_view().into_any()
+                                }}
+                            </div>
+                        </div>
+                    </Show>
+                </div>
+                <div class="pop-anchor">
+                    <button class="avatar-btn" on:click=move |_| { menu_open.update(|o| *o = !*o); notif_open.set(false); }>
+                        {move || c.user.get().map(|u| view! { <Avatar name=u.name.clone() color=u.color.clone()/> })}
+                    </button>
+                    <Show when=move || menu_open.get()>
+                        <div class="backdrop-clear" on:click=move |_| menu_open.set(false)></div>
+                        <div class="popover menu-pop" on:click=move |_| menu_open.set(false)>
+                            {move || c.user.get().map(|u| view! {
+                                <div class="menu-user">
+                                    <div class="menu-name">{u.name.clone()}</div>
+                                    <div class="muted sm">{u.email.clone()}" · "{u.role.clone()}</div>
+                                </div>
+                            })}
+                            <a class="menu-item" href="#/settings"><Icon name="sliders"/>"Settings & API tokens"</a>
+                            <a class="menu-item" href="#/glossary"><Icon name="book"/>"Glossary"</a>
+                            <button class="menu-item" on:click=logout><Icon name="logout"/>"Sign out"</button>
+                        </div>
+                    </Show>
+                </div>
+            </div>
+        </header>
+    }
+}
+
+#[component]
+pub fn Avatar(#[prop(into)] name: String, #[prop(into)] color: String, #[prop(optional)] size: Option<u32>) -> impl IntoView {
+    let initials: String = name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase();
+    let s = size.unwrap_or(28);
+    view! {
+        <span class="avatar" title=name style=format!("background:{color};width:{s}px;height:{s}px;font-size:{}px", s * 2 / 5)>{initials}</span>
+    }
+}
+
+#[component]
+fn NewPageModal() -> impl IntoView {
+    let c = ctx();
+    let templates = RwSignal::new(Vec::<Template>::new());
+    let title = RwSignal::new(String::new());
+    let kind = RwSignal::new("page".to_string());
+    let tpl = RwSignal::new("blank".to_string());
+    leptos::task::spawn_local(async move {
+        if let Ok(t) = api::get::<Vec<Template>>("/api/templates").await {
+            templates.set(t);
+        }
+    });
+    let create = move || {
+        let Some((space, parent)) = c.new_page.get_untracked() else { return };
+        let k = kind.get_untracked();
+        let t = tpl.get_untracked();
+        let template = if t == "blank" || t == "live-blank" || t == "wb-blank" { None } else { Some(t) };
+        let req = NewPage { space_id: space, parent_id: parent, title: title.get_untracked(), kind: k, template };
+        spawn(async move {
+            let p: PageMeta = api::post("/api/pages", &req).await?;
+            c.new_page.set(None);
+            c.tree_rev.update(|v| *v += 1);
+            navigate(&format!("/page/{}", p.id));
+            Ok(())
+        });
+    };
+    let kinds = [("page", "Page", "Structured, versioned docs"), ("live", "Live doc", "Real-time co-writing"), ("whiteboard", "Whiteboard", "Infinite visual canvas"), ("database", "Database", "Tables, boards & cards")];
+    view! {
+        <div class="modal-backdrop" on:click=move |_| c.new_page.set(None)>
+            <div class="modal wide" on:click=|ev| ev.stop_propagation()>
+                <div class="modal-head">
+                    <h2>"Create"</h2>
+                    <button class="icon-btn ghost" on:click=move |_| c.new_page.set(None)><Icon name="x"/></button>
+                </div>
+                <div class="kind-tabs">
+                    {kinds.into_iter().map(|(k, label, desc)| view! {
+                        <button class="kind-tab" class:active=move || kind.get() == k on:click=move |_| {
+                            kind.set(k.to_string());
+                            tpl.set(match k { "live" => "live-blank", "whiteboard" => "wb-blank", "database" => "db-tasks", _ => "blank" }.to_string());
+                        }>
+                            <span class="kind-emoji">{kind_icon(k)}</span>
+                            <span class="kind-name">{label}</span>
+                            <span class="kind-desc">{desc}</span>
+                        </button>
+                    }).collect_view()}
+                </div>
+                <input class="input lg" placeholder="Title" prop:value=move || title.get()
+                    on:input=move |ev| title.set(event_target_value(&ev))
+                    on:keydown=move |ev| if ev.key() == "Enter" { create() } />
+                <div class="label-sm">"Template"</div>
+                <div class="template-grid">
+                    <For each={move || templates.get().into_iter().filter(|t| t.kind == kind.get()).collect::<Vec<_>>()} key=|t| t.id.clone() children=move |t: Template| {
+                            let id = t.id.clone();
+                            let id2 = t.id.clone();
+                            view! {
+                                <button class="template" class:active=move || tpl.get() == id on:click=move |_| tpl.set(id2.clone())>
+                                    <span class="template-icon">{t.icon.clone()}</span>
+                                    <span class="template-name">{t.name.clone()}</span>
+                                    <span class="template-desc">{t.description.clone()}</span>
+                                </button>
+                            }
+                        }/>
+                </div>
+                <div class="modal-foot">
+                    <button class="btn ghost" on:click=move |_| c.new_page.set(None)>"Cancel"</button>
+                    <button class="btn primary" on:click=move |_| create()>"Create"</button>
+                </div>
+            </div>
+        </div>
+    }
+}

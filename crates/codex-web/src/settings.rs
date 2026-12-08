@@ -1,0 +1,127 @@
+//! Personal settings: profile, appearance, API tokens, server connection (desktop/mobile).
+
+use crate::{api, icons::Icon, shell::Avatar, state::*};
+use codex_core::*;
+use leptos::prelude::*;
+use serde_json::json;
+
+#[component]
+pub fn Settings() -> impl IntoView {
+    let c = ctx();
+    let me = c.me();
+    let name = RwSignal::new(me.name.clone());
+    let color = RwSignal::new(me.color.clone());
+    let pw = RwSignal::new(String::new());
+    let tokens = RwSignal::new(Vec::<ApiToken>::new());
+    let new_token = RwSignal::new(None::<String>);
+    let server = RwSignal::new(api::store_get("codex.server").unwrap_or_default());
+    let load_tokens = move || {
+        leptos::task::spawn_local(async move {
+            tokens.set(api::get("/api/tokens").await.unwrap_or_default());
+        });
+    };
+    load_tokens();
+    let save_profile = move |_| {
+        let body = json!({ "name": name.get_untracked(), "color": color.get_untracked() });
+        spawn(async move {
+            let u: User = api::put("/api/me", &body).await?;
+            ctx().user.set(Some(u));
+            ctx().ok("Profile saved");
+            Ok(())
+        });
+    };
+    let save_pw = move |_| {
+        let p = pw.get_untracked();
+        spawn(async move {
+            let _: User = api::put("/api/me", &json!({ "password": p })).await?;
+            pw.set(String::new());
+            ctx().ok("Password changed");
+            Ok(())
+        });
+    };
+    let create_token = move |_| {
+        let Some(n) = prompt("Token name (e.g. “BI dashboard”)", "") else { return };
+        spawn(async move {
+            let t: ApiToken = api::post("/api/tokens", &json!({ "name": n })).await?;
+            new_token.set(Some(t.token));
+            load_tokens();
+            Ok(())
+        });
+    };
+    let save_server = move |_| {
+        let s = server.get_untracked().trim().trim_end_matches('/').to_string();
+        if s.is_empty() {
+            api::store_del("codex.server");
+        } else {
+            api::store_set("codex.server", &s);
+        }
+        api::set_token(None);
+        let _ = window().location().reload();
+    };
+    let native = api::is_native_shell();
+    view! {
+        <div class="page-wrap">
+            <h1>"Settings"</h1>
+            <div class="card">
+                <h3>"Profile"</h3>
+                <div class="row gap">
+                    {move || view! { <Avatar name=name.get() color=color.get() size=48/> }}
+                    <div class="grow">
+                        <label class="field">"Display name"<input class="input" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
+                        <div class="row gap wrap">
+                            {PRESENCE_COLORS.iter().map(|col| view! { <button class="swatch round" class:active=move || color.get() == *col style=format!("background:{col}") on:click=move |_| color.set(col.to_string())></button> }).collect_view()}
+                        </div>
+                    </div>
+                </div>
+                <div class="muted sm">{format!("{} · @{} · {} · release ring: {}", me.email, me.handle, me.role, me.ring)}</div>
+                <div class="row gap end"><button class="btn primary sm" on:click=save_profile>"Save profile"</button></div>
+            </div>
+            <div class="card">
+                <h3>"Appearance"</h3>
+                <div class="seg">
+                    {["dark", "light"].into_iter().map(|t| view! { <button class:active=move || c.theme.get() == t on:click=move |_| c.theme.set(t.into())><Icon name=if t == "dark" { "moon" } else { "sun" } size=14/>{if t == "dark" { "Dark" } else { "Light" }}</button> }).collect_view()}
+                </div>
+            </div>
+            <div class="card">
+                <h3>"Password"</h3>
+                <div class="row gap">
+                    <input class="input grow" type="password" placeholder="New password (8+ characters)" prop:value=move || pw.get() on:input=move |ev| pw.set(event_target_value(&ev))/>
+                    <button class="btn sm" disabled=move || pw.get().len() < 8 on:click=save_pw>"Change password"</button>
+                </div>
+            </div>
+            <div class="card">
+                <div class="row gap"><h3 class="grow">"API tokens"</h3><button class="btn sm" on:click=create_token><Icon name="plus" size=14/>"New token"</button></div>
+                <p class="muted sm">"Use a token as "<code>"Authorization: Bearer …"</code>" for the read API ("<code>"/api/v1/databases/{id}/rows"</code>", "<code>"/api/v1/pages/{id}"</code>") and the full REST API. Tokens act with your permissions."</p>
+                {move || new_token.get().map(|t| view! {
+                    <div class="callout warning"><span>"🔑"</span><div>"Copy your token now — it won't be shown again:"<input class="input mono" readonly=true prop:value=t/></div></div>
+                })}
+                <div class="list">
+                    {move || tokens.get().into_iter().map(|t| {
+                        let prefix = t.token.clone();
+                        view! {
+                            <div class="list-row">
+                                <Icon name="key" size=14/>
+                                <b>{t.name.clone()}</b>
+                                <code class="muted xs">{format!("{}…", t.token)}</code>
+                                <span class="grow muted xs">{format!("created {}", ago(t.created_at))}</span>
+                                <button class="icon-btn danger" title="Revoke" on:click=move |_| {
+                                    let p = prefix.clone();
+                                    spawn(async move { let _: serde_json::Value = api::del(&format!("/api/tokens/{p}")).await?; load_tokens(); Ok(()) });
+                                }><Icon name="trash" size=14/></button>
+                            </div>
+                        }
+                    }).collect_view()}
+                </div>
+            </div>
+            <div class="card">
+                <h3>"Server"</h3>
+                <p class="muted sm">{if native { "The desktop/mobile app includes a private built-in server. Point it at your team's hosted Codex to collaborate." } else { "This web app talks to the server it was loaded from. You can point it at another Codex server." }}</p>
+                <div class="row gap">
+                    <input class="input grow" placeholder=if native { "Built-in server (leave empty)" } else { "Same origin (leave empty)" } prop:value=move || server.get() on:input=move |ev| server.set(event_target_value(&ev))/>
+                    <button class="btn sm" on:click=save_server>"Connect"</button>
+                </div>
+                <div class="muted xs">{move || format!("Connected to {} · Codex {} · AI: {}", origin(), c.info.get().version, c.info.get().ai_provider)}</div>
+            </div>
+        </div>
+    }
+}

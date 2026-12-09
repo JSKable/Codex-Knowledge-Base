@@ -11,13 +11,25 @@ pub fn Login() -> impl IntoView {
     let password = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
+    // In the app, an empty base means the built-in server couldn't be reached, and requests
+    // would go to the bundled files instead of an API. Ask for a server rather than failing later.
+    let needs_server = api::base().is_empty() && api::is_native_shell();
     let error = RwSignal::new(
-        current_hash().split("error=").nth(1).map(|e| js_sys::decode_uri_component(e).ok().and_then(|s| s.as_string()).unwrap_or_default()),
+        current_hash()
+            .split("error=")
+            .nth(1)
+            .map(|e| js_sys::decode_uri_component(e).ok().and_then(|s| s.as_string()).unwrap_or_default())
+            .or_else(|| needs_server.then(|| "The app's built-in server isn't available. Enter your Codex server address below to continue.".to_string())),
     );
     let server = RwSignal::new(api::base());
-    let show_server = RwSignal::new(false);
+    let show_server = RwSignal::new(needs_server);
 
     let submit = move || {
+        if api::base().is_empty() && api::is_native_shell() {
+            show_server.set(true);
+            error.set(Some("Enter your Codex server address below first.".to_string()));
+            return;
+        }
         busy.set(true);
         error.set(None);
         let req = LoginReq { email: email.get_untracked(), password: password.get_untracked(), name: Some(name.get_untracked()) };
@@ -41,6 +53,7 @@ pub fn Login() -> impl IntoView {
         leptos::task::spawn_local(async move {
             match api::get::<ServerInfo>("/api/info").await {
                 Ok(i) => {
+                    error.set(None);
                     let has = i.has_users;
                     c.info.set(i);
                     mode.set(if has { "login" } else { "register" });
@@ -93,7 +106,7 @@ pub fn Login() -> impl IntoView {
                     }}
                 </div>
                 <div class="server-config">
-                    <button class="link-btn" on:click=move |_| show_server.update(|s| *s = !*s)><Icon name="globe" size=13/>" Server: "{move || { let b = server.get(); if b.is_empty() { "this site".to_string() } else { b } }}</button>
+                    <button class="link-btn" on:click=move |_| show_server.update(|s| *s = !*s)><Icon name="globe" size=13/>" Server: "{move || { let b = server.get(); if !b.is_empty() { b } else if api::is_native_shell() { "not set".to_string() } else { "this site".to_string() } }}</button>
                     <Show when=move || show_server.get()>
                         <div class="row gap">
                             <input class="input sm" placeholder="https://codex.yourcompany.com" prop:value=move || server.get() on:input=move |ev| server.set(event_target_value(&ev))/>

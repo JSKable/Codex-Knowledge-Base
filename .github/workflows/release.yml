@@ -111,6 +111,7 @@ jobs:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
         run: |
           cargo tauri android init
+          ./android/patch-android.sh
           cargo tauri android build --apk --aab
       - name: Sign APK/AAB
         if: env.HAS_SIGNING_KEY == 'true'

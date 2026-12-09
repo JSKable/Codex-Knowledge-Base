@@ -5,3 +5,10 @@ crates/codex-desktop/gen
 *.db
 *.db-*
 .DS_Store
+/android-out
+
+# Android signing secrets: never commit
+*.jks
+*.keystore
+*.p12
+keystore.properties

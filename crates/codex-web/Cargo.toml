@@ -29,5 +29,5 @@ features = [
   "BlobEvent", "Blob", "BlobPropertyBag", "File", "FileList", "Navigator", "HtmlVideoElement", "HtmlMediaElement", "Url",
   "ScrollIntoViewOptions", "ScrollBehavior", "ScrollLogicalPosition", "CssStyleDeclaration", "Clipboard", "Text",
   "SvgElement", "SvgGraphicsElement", "HtmlAnchorElement", "CaretPosition", "DocumentFragment",
-  "HtmlCanvasElement", "CanvasRenderingContext2d", "HtmlImageElement", "RecordingState",
+  "HtmlCanvasElement", "CanvasRenderingContext2d", "HtmlImageElement", "RecordingState", "console",
 ]

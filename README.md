@@ -128,7 +128,7 @@ cd crates/codex-desktop
 cargo tauri dev                     # desktop, hot reload
 cargo tauri build                   # installers for the current OS (.dmg/.app, .msi/.exe, .deb/.rpm/.AppImage)
 
-cargo tauri android init && cargo tauri android build    # needs the Android SDK + NDK
+cargo tauri android init && ./android/patch-android.sh && cargo tauri android build    # needs the Android SDK + NDK
 cargo tauri ios init && cargo tauri ios build            # needs macOS + Xcode + an Apple team
 ```
 

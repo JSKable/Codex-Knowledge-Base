@@ -94,7 +94,38 @@ async fn handle<T: DeserializeOwned>(res: Result<Response, gloo_net::Error>) -> 
         return Err(msg);
     }
     let text = res.text().await.map_err(|e| e.to_string())?;
-    serde_json::from_str(if text.is_empty() { "null" } else { &text }).map_err(|e| format!("Bad response: {e}"))
+    serde_json::from_str(if text.is_empty() { "null" } else { &text }).map_err(|e| {
+        if text.trim_start().starts_with('<') {
+            not_api_error()
+        } else {
+            format!("Bad response: {e}")
+        }
+    })
+}
+
+/// Message for a reply that is a web page rather than API JSON: the base URL points at
+/// something that is not a Codex server (or, in the app, at the bundled files).
+fn not_api_error() -> String {
+    let b = base();
+    if b.is_empty() && is_native_shell() {
+        "The app's built-in server isn't available. Tap \"Server\" below and enter your Codex server address.".to_string()
+    } else if b.is_empty() {
+        "This site didn't answer like a Codex server. Check the server address below.".to_string()
+    } else {
+        format!("{b} didn't answer like a Codex server. Check the server address below.")
+    }
+}
+
+/// True when running inside the Tauri desktop/mobile shell rather than a browser.
+pub fn is_native_shell() -> bool {
+    let Some(w) = web_sys::window() else { return false };
+    if js_sys::Reflect::get(&w, &JsValue::from_str("__TAURI_INTERNALS__")).map(|v| !v.is_undefined() && !v.is_null()).unwrap_or(false) {
+        return true;
+    }
+    let loc = w.location();
+    let host = loc.hostname().unwrap_or_default();
+    let proto = loc.protocol().unwrap_or_default();
+    proto == "tauri:" || host == "tauri.localhost"
 }
 
 pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -129,20 +160,32 @@ pub fn enc(s: &str) -> String {
 }
 
 /// Inside the Tauri shell, ask the native side for the embedded server's address.
+/// The Tauri IPC bridge can appear a moment after the page starts (notably on Android),
+/// so keep trying for a few seconds before giving up.
 pub async fn tauri_server_url() -> Option<String> {
-    let w = web_sys::window()?;
-    let internals = js_sys::Reflect::get(&w, &JsValue::from_str("__TAURI_INTERNALS__")).ok()?;
-    if internals.is_undefined() || internals.is_null() {
+    if !is_native_shell() {
         return None;
     }
-    let invoke = js_sys::Reflect::get(&internals, &JsValue::from_str("invoke")).ok()?.dyn_into::<js_sys::Function>().ok()?;
-    let promise = invoke.call1(&internals, &JsValue::from_str("server_url")).ok()?.dyn_into::<js_sys::Promise>().ok()?;
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok()?.as_string()
+    for attempt in 0..30 {
+        if attempt > 0 {
+            gloo_timers::future::TimeoutFuture::new(100).await;
+        }
+        match invoke_server_url().await {
+            Ok(url) if !url.is_empty() => return Some(url),
+            Ok(_) => {}
+            Err(e) => web_sys::console::warn_1(&JsValue::from_str(&format!("server_url not ready (try {attempt}): {e:?}"))),
+        }
+    }
+    None
 }
 
-pub fn is_native_shell() -> bool {
-    web_sys::window()
-        .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("__TAURI_INTERNALS__")).ok())
-        .map(|v| !v.is_undefined())
-        .unwrap_or(false)
+async fn invoke_server_url() -> Result<String, JsValue> {
+    let w = web_sys::window().ok_or("no window")?;
+    let internals = js_sys::Reflect::get(&w, &JsValue::from_str("__TAURI_INTERNALS__"))?;
+    if internals.is_undefined() || internals.is_null() {
+        return Err("__TAURI_INTERNALS__ missing".into());
+    }
+    let invoke = js_sys::Reflect::get(&internals, &JsValue::from_str("invoke"))?.dyn_into::<js_sys::Function>()?;
+    let promise = invoke.call1(&internals, &JsValue::from_str("server_url"))?.dyn_into::<js_sys::Promise>()?;
+    Ok(wasm_bindgen_futures::JsFuture::from(promise).await?.as_string().unwrap_or_default())
 }

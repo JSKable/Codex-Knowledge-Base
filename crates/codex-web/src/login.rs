@@ -5,8 +5,8 @@ use leptos::prelude::*;
 #[component]
 pub fn Login() -> impl IntoView {
     let c = ctx();
-    let has_users = c.info.get_untracked().has_users;
-    let mode = RwSignal::new(if has_users { "login" } else { "register" });
+    let start_mode = |i: &ServerInfo| if i.has_users || !i.registration_open { "login" } else { "register" };
+    let mode = RwSignal::new(start_mode(&c.info.get_untracked()));
     let email = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
@@ -46,6 +46,18 @@ pub fn Login() -> impl IntoView {
             busy.set(false);
         });
     };
+    // Refresh server info so the sign-up option reflects the current state (e.g. after the
+    // first admin was created in this browser session and then signed out).
+    if !needs_server {
+        leptos::task::spawn_local(async move {
+            if let Ok(i) = api::get::<ServerInfo>("/api/info").await {
+                if !i.registration_open {
+                    mode.set("login");
+                }
+                c.info.set(i);
+            }
+        });
+    }
     let save_server = move |_| {
         let s = server.get_untracked().trim().trim_end_matches('/').to_string();
         api::store_set("codex.server", &s);
@@ -54,9 +66,8 @@ pub fn Login() -> impl IntoView {
             match api::get::<ServerInfo>("/api/info").await {
                 Ok(i) => {
                     error.set(None);
-                    let has = i.has_users;
+                    mode.set(start_mode(&i));
                     c.info.set(i);
-                    mode.set(if has { "login" } else { "register" });
                     c.ok("Connected");
                 }
                 Err(e) => c.err(format!("Couldn't reach server: {e}")),
@@ -99,7 +110,9 @@ pub fn Login() -> impl IntoView {
                     <a class="btn block" href=move || api::url("/api/auth/sso/start")><Icon name="key"/>"Continue with SSO"</a>
                 </Show>
                 <div class="login-switch">
-                    {move || if mode.get() == "login" {
+                    {move || if !c.info.get().registration_open {
+                        view! { <span class="muted">"Need an account? Ask your workspace administrator to create one for you."</span> }.into_any()
+                    } else if mode.get() == "login" {
                         view! { <span>"New here? "<a href="javascript:void(0)" on:click=move |_| mode.set("register")>"Create an account"</a></span> }.into_any()
                     } else {
                         view! { <span>"Have an account? "<a href="javascript:void(0)" on:click=move |_| mode.set("login")>"Sign in"</a></span> }.into_any()

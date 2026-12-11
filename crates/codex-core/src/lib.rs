@@ -51,11 +51,15 @@ pub struct LoginReq {
     pub name: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerInfo {
     pub name: String,
     pub version: String,
     pub has_users: bool,
+    /// Whether the login screen may offer "Create an account". False once an admin exists;
+    /// defaults to true so clients talking to older servers keep their previous behaviour.
+    #[serde(default = "default_true")]
+    pub registration_open: bool,
     pub sso_enabled: bool,
     pub ai_provider: String,
     pub flags: Vec<String>,
@@ -659,3 +663,21 @@ pub const PRESENCE_COLORS: [&str; 10] = [
 pub const STICKY_COLORS: [&str; 6] = ["#fde68a", "#fbcfe8", "#bfdbfe", "#bbf7d0", "#ddd6fe", "#fed7aa"];
 
 pub const MAX_BATCH: usize = 1500;
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ServerInfo {
+    fn default() -> Self {
+        ServerInfo {
+            name: String::new(),
+            version: String::new(),
+            has_users: false,
+            registration_open: true,
+            sso_enabled: false,
+            ai_provider: String::new(),
+            flags: vec![],
+        }
+    }
+}

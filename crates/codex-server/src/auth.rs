@@ -67,14 +67,22 @@ pub fn create_user(conn: &Connection, email: &str, name: &str, password: Option<
     Ok(load_user(conn, &id)?)
 }
 
+/// Once any administrator account exists, self-service sign-up is closed and new
+/// accounts can only be created by an admin (or provisioned through SSO/SCIM).
+pub fn admin_exists(conn: &Connection) -> Result<bool, AppError> {
+    Ok(conn.query_row("SELECT 1 FROM users WHERE role='admin' LIMIT 1", [], |_| Ok(())).optional()?.is_some())
+}
+
 pub async fn info(State(st): State<S>) -> R<ServerInfo> {
     let conn = st.db();
     let has_users: i64 = conn.query_row("SELECT COUNT(*) FROM users WHERE password_hash != ''", [], |r| r.get(0))?;
+    let registration_open = !admin_exists(&conn)?;
     let s = st.settings();
     Ok(Json(ServerInfo {
         name: s.org_name.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
         has_users: has_users > 0,
+        registration_open,
         sso_enabled: !s.oidc_issuer.is_empty() && !s.oidc_client_id.is_empty(),
         ai_provider: if st.cfg.anthropic_key.is_some() { format!("Claude ({})", st.cfg.ai_model) } else { "Built-in (local)".into() },
         flags: {
@@ -100,6 +108,9 @@ pub async fn register(State(st): State<S>, Json(req): Json<LoginReq>) -> R<AuthR
     let s = st.settings();
     let conn = st.db();
     let real_users: i64 = conn.query_row("SELECT COUNT(*) FROM users WHERE password_hash != ''", [], |r| r.get(0))?;
+    if admin_exists(&conn)? {
+        return Err(forbidden("Sign-up is closed. Ask your workspace administrator to create an account for you."));
+    }
     if s.sso_enforced && real_users > 0 {
         return Err(forbidden("Your organization requires single sign-on"));
     }

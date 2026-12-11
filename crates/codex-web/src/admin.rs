@@ -81,14 +81,21 @@ fn Users() -> impl IntoView {
     let email = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
     let role = RwSignal::new("member".to_string());
+    let password = RwSignal::new(String::new());
     let temp = RwSignal::new(None::<(String, String)>);
     let invite = move |_| {
-        let body = json!({ "email": email.get_untracked(), "name": name.get_untracked(), "role": role.get_untracked() });
+        let pw = password.get_untracked();
+        if !pw.is_empty() && pw.len() < 8 {
+            ctx().err("Password must be at least 8 characters");
+            return;
+        }
+        let body = json!({ "email": email.get_untracked(), "name": name.get_untracked(), "role": role.get_untracked(), "password": (!pw.is_empty()).then_some(pw) });
         spawn(async move {
             let r: Value = api::post("/api/admin/users", &body).await?;
             temp.set(Some((r["user"]["email"].as_str().unwrap_or("").to_string(), r["temporary_password"].as_str().unwrap_or("").to_string())));
             email.set(String::new());
             name.set(String::new());
+            password.set(String::new());
             inviting.set(false);
             load_users(list);
             Ok(())
@@ -101,12 +108,13 @@ fn Users() -> impl IntoView {
             <button class="btn primary sm" on:click=move |_| inviting.set(true)><Icon name="plus" size=14/>"Add person"</button>
         </div>
         {move || temp.get().map(|(e, p)| view! {
-            <div class="callout success"><span>"✅"</span><div>"Account created for "<b>{e}</b>". Temporary password: "<code>{p}</code>" — share it securely; they can change it in Settings."</div><button class="icon-btn" on:click=move |_| temp.set(None)><Icon name="x" size=14/></button></div>
+            <div class="callout success"><span>"✅"</span><div>"Account created for "<b>{e}</b>". Password: "<code>{p}</code>" — share it securely; they can change it in Settings."</div><button class="icon-btn" on:click=move |_| temp.set(None)><Icon name="x" size=14/></button></div>
         })}
         <Show when=move || inviting.get()>
             <div class="card row gap wrap">
                 <input class="input" placeholder="Name" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
                 <input class="input grow" placeholder="email@company.com" prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev))/>
+                <input class="input" type="password" autocomplete="new-password" placeholder="Password (blank = generate)" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
                 <select class="input" on:change=move |ev| role.set(event_target_value(&ev))>
                     <option value="member">"Member"</option>
                     <option value="guest">"Guest (only spaces they're added to)"</option>

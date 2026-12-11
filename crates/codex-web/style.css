@@ -118,7 +118,7 @@ svg { flex-shrink: 0; }
 .hidden { display: none !important; }
 .strike { text-decoration: line-through; opacity: 0.6; }
 .block { display: flex; width: 100%; justify-content: center; }
-.mobile-only { display: none; }
+.mobile-only, .icon-btn.mobile-only { display: none; }
 .span-2 { grid-column: span 2; }
 
 /* ---------------------------------------------------------------- controls */
@@ -348,7 +348,9 @@ select.input { cursor: pointer; }
 .tree-row.active .tree-link { color: var(--text); font-weight: 550; }
 .tree-link .lock { color: var(--warn); }
 .tree-link .page-icon { font-size: 14px; padding: 0; margin: 0; width: 18px; text-align: center; border-radius: 0; flex-shrink: 0; }
-.main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }
+/* Pin to the content column: on narrow screens the sidebar is position: fixed (out of
+   the grid), so auto-placement would otherwise drop .main into the 0px first column. */
+.main { grid-column: 2; grid-row: 1; display: flex; flex-direction: column; min-width: 0; height: 100vh; }
 .topbar { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 16px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(10px); flex-shrink: 0; position: relative; z-index: 40; }
 .topbar-left, .topbar-right { display: flex; align-items: center; gap: 6px; }
 .topbar-left { flex: 1; min-width: 0; }
@@ -941,7 +943,8 @@ textarea.wb-text.kind-text { background: var(--surface); }
   .app { grid-template-columns: 0 1fr; }
   .app .sidebar { position: fixed; z-index: 90; width: 280px; height: 100vh; box-shadow: var(--shadow); transform: translateX(0); transition: transform 0.2s; visibility: visible; }
   .app.sidebar-collapsed .sidebar { transform: translateX(-100%); }
-  .mobile-only { display: inline-flex; }
+  .mobile-only, .icon-btn.mobile-only { display: inline-flex; }
+  .sidebar-reopen { display: none; }
   .page-wrap { padding: 22px 16px 80px; }
   .page-content { padding: 24px 18px 100px; }
   h1.title, .title-input { font-size: 30px; }

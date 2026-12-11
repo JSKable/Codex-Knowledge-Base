@@ -233,6 +233,31 @@ pub fn BlockWidget(block: Block, editable: bool, #[prop(optional)] on_change: Op
             .into_any()
         }
         "macro" => view! { <Macro block=b editable=editable on_change=on_change/> }.into_any(),
+        "table" => {
+            let rows: Vec<Vec<String>> = serde_json::from_value(b.props["rows"].clone()).unwrap_or_default();
+            let header = b.props["header"].as_bool().unwrap_or(true);
+            let (head, body) = if header && !rows.is_empty() { (rows[0].clone(), rows[1..].to_vec()) } else { (vec![], rows) };
+            view! {
+                <div class="blk-table-wrap">
+                    <table class="data-table blk-table">
+                        {(!head.is_empty()).then(|| view! { <thead><tr>{head.into_iter().map(|c| view! { <th>{c}</th> }).collect_view()}</tr></thead> })}
+                        <tbody>{body.into_iter().map(|r| view! { <tr>{r.into_iter().map(|c| view! { <td>{c}</td> }).collect_view()}</tr> }).collect_view()}</tbody>
+                    </table>
+                </div>
+            }
+            .into_any()
+        }
+        "file" => {
+            let id = b.props["media_id"].as_str().unwrap_or("").to_string();
+            let name = b.props["name"].as_str().unwrap_or("File").to_string();
+            let label = name.clone();
+            view! {
+                <a class="file-chip" href=media_src(&id) target="_blank" rel="noopener" download=name.clone()>
+                    <Icon name="paperclip" size=14/><span class="grow">{label}</span>
+                </a>
+            }
+            .into_any()
+        }
         _ => view! { <div class="muted">{format!("[{}]", block.kind)}</div> }.into_any(),
     }
 }

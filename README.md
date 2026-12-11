@@ -42,6 +42,7 @@ at a hosted team server instead.
   - Sort, filter, a row detail drawer, per-property restrictions, and a read API (`GET /api/v1/databases/{id}/rows`).
 - **Video messages**: record screen, camera, or screen with a camera bubble, right in the browser. Insert them into pages or comments.
 - **Templates**, page tree, child pages, starring, labels, and Markdown export.
+- **Import from other tools**: bring pages in from **Notion** (upload its "Markdown & CSV" export zip from a space's **Import** button). Page hierarchy, formatting, links between pages, images, attachments and databases (with typed columns) come across. Importers share one interface (`crates/codex-server/src/import`), so more platforms can be added.
 
 ### Collaboration
 - **Real-time co-editing** over WebSockets with presence avatars, per-block cursors and live whiteboard cursors. Conflicts resolve per block or element with last-writer-wins.

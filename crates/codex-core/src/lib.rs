@@ -619,6 +619,33 @@ pub struct Unfurl {
     pub site: String,
 }
 
+// ---------------------------------------------------------------- import
+
+/// A platform that pages can be imported from (Notion, ...).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImportSource {
+    /// Stable id used in `POST /api/import/{id}`.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// File extensions accepted by the file picker, e.g. ".zip,.md".
+    pub accept: String,
+    /// Short how-to shown next to the file picker.
+    pub help: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImportReport {
+    /// Top-level pages created by the import, in source order.
+    pub root_ids: Vec<String>,
+    pub pages: usize,
+    pub databases: usize,
+    pub rows: usize,
+    pub files: usize,
+    /// Things that could not be imported faithfully (missing files, unsupported content).
+    pub warnings: Vec<String>,
+}
+
 // ---------------------------------------------------------------- realtime
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -11,6 +11,7 @@ pub mod api_pages;
 pub mod api_spaces;
 pub mod auth;
 pub mod automation;
+pub mod import;
 pub mod common;
 pub mod db;
 pub mod realtime;
@@ -186,6 +187,9 @@ pub fn router(state: S) -> Router {
         // media
         .route("/api/media", post(api_media::upload).get(api_media::list))
         .route("/api/media/{id}", get(api_media::fetch))
+        // import from other platforms
+        .route("/api/import/sources", get(import::sources))
+        .route("/api/import/{source}", post(import::run))
         // discovery
         .route("/api/search", get(search::search))
         .route("/api/home", get(hm::home))

@@ -217,6 +217,10 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
                             </div>
                             {move || remote.get().map(|items| {
                                 let rows = tree_order(&items);
+                                let all_ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
+                                let total = all_ids.len();
+                                let all_ids = StoredValue::new(all_ids);
+                                let all_checked = move || total > 0 && chosen.get().len() == total;
                                 view! {
                                     <div class="field">
                                         <div class="row between">
@@ -224,6 +228,20 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
                                             <span class="muted xs">"Subpages are included automatically"</span>
                                         </div>
                                         <div class="import-pick">
+                                            {(total > 0).then(|| view! {
+                                                <label class="row gap import-pick-row import-pick-all">
+                                                    <input type="checkbox" prop:checked=all_checked
+                                                        prop:indeterminate=move || !chosen.get().is_empty() && !all_checked()
+                                                        on:change=move |_| {
+                                                            if all_checked() {
+                                                                chosen.set(HashSet::new());
+                                                            } else {
+                                                                chosen.set(all_ids.get_value().into_iter().collect());
+                                                            }
+                                                        }/>
+                                                    <b class="grow">{format!("Select all ({total})")}</b>
+                                                </label>
+                                            })}
                                             {if rows.is_empty() { Some(view! { <div class="empty sm">"Nothing is shared with this connection yet."</div> }) } else { None }}
                                             {rows.into_iter().map(|(it, depth)| {
                                                 let id = it.id.clone();

@@ -90,9 +90,6 @@ pub fn Sidebar() -> impl IntoView {
                 </For>
             </div>
         </aside>
-        <Show when=move || !c.sidebar_open.get()>
-            <button class="sidebar-reopen icon-btn" on:click=move |_| c.sidebar_open.set(true)><Icon name="menu"/></button>
-        </Show>
     }
 }
 
@@ -273,6 +270,11 @@ pub fn Topbar() -> impl IntoView {
         <header class="topbar">
             <div class="topbar-left">
                 <button class="icon-btn ghost mobile-only" on:click=move |_| c.sidebar_open.update(|o| *o = !*o)><Icon name="menu"/></button>
+                // Lives in the topbar, not the `.app` grid: as a grid child it took the
+                // content column and pushed `.main` into the 0px sidebar column.
+                <Show when=move || !c.sidebar_open.get()>
+                    <button class="icon-btn ghost sidebar-reopen" title="Expand sidebar" on:click=move |_| c.sidebar_open.set(true)><Icon name="menu"/></button>
+                </Show>
             </div>
             <div class="topbar-right">
                 <button class="btn ghost sm ai-btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/><span>"Ask AI"</span></button>

@@ -128,6 +128,10 @@ pub fn page_text(conn: &Connection, page_id: &str) -> (String, String, String) {
                     body.push_str(&t);
                     body.push('\n');
                 }
+                if let Some(c) = b.props.get("plain").and_then(|c| c.as_str()) {
+                    body.push_str(c);
+                    body.push('\n');
+                }
                 if let Some(c) = b.props.get("caption").and_then(|c| c.as_str()) {
                     body.push_str(c);
                     body.push('\n');

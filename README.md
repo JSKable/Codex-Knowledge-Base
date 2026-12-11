@@ -42,6 +42,7 @@ at a hosted team server instead.
   - Sort, filter, a row detail drawer, per-property restrictions, and a read API (`GET /api/v1/databases/{id}/rows`).
 - **Video messages**: record screen, camera, or screen with a camera bubble, right in the browser. Insert them into pages or comments.
 - **Templates**, page tree, child pages, starring, labels, and Markdown export.
+- **Import from other tools**: bring pages in from **Notion** from a space's **Import** button, either by uploading its "Markdown & CSV" export zip or by connecting with a Notion API token and picking the pages to import (no export needed). Page hierarchy, formatting, links between pages, images, attachments and databases (with typed columns) come across. Importers share one interface (`crates/codex-server/src/import`), so more platforms can be added.
 
 ### Collaboration
 - **Real-time co-editing** over WebSockets with presence avatars, per-block cursors and live whiteboard cursors. Conflicts resolve per block or element with last-writer-wins.
@@ -118,6 +119,7 @@ For a single self-contained binary with the client baked in, build with
 | `CODEX_AI_MODEL` | built-in default | Override the Claude model |
 | `CODEX_TRUST_PROXY` | unset | Trust `X-Forwarded-For` (needed for the IP allowlist behind a proxy) |
 | `CODEX_NO_SEED` | unset | Skip the demo workspace |
+| `CODEX_NOTION_API_URL` | `https://api.notion.com/v1` | Notion API base for the Notion importer (for a proxy or a test mock) |
 
 ### Native apps (Tauri 2)
 

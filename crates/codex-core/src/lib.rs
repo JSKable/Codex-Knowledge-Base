@@ -631,6 +631,69 @@ pub struct Unfurl {
     pub site: String,
 }
 
+// ---------------------------------------------------------------- import
+
+/// A platform that pages can be imported from (Notion, ...).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImportSource {
+    /// Stable id used in `POST /api/import/{id}`.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// File extensions accepted by the file picker, e.g. ".zip,.md".
+    pub accept: String,
+    /// Short how-to shown next to the file picker.
+    pub help: String,
+    /// "file": upload an export; "token": connect with an API token and pick pages.
+    #[serde(default)]
+    pub mode: String,
+}
+
+/// A page or database visible through a connected platform's API.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct RemoteItem {
+    pub id: String,
+    pub title: String,
+    pub icon: String,
+    /// page | database
+    pub kind: String,
+    /// Parent item id when the parent is also visible, for showing a tree.
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct RemoteListReq {
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct RemoteImportReq {
+    pub token: String,
+    pub space_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Items to import; their subpages come along.
+    pub items: Vec<RemoteItem>,
+    #[serde(default = "yes")]
+    pub publish: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImportReport {
+    /// Top-level pages created by the import, in source order.
+    pub root_ids: Vec<String>,
+    pub pages: usize,
+    pub databases: usize,
+    pub rows: usize,
+    pub files: usize,
+    /// Things that could not be imported faithfully (missing files, unsupported content).
+    pub warnings: Vec<String>,
+}
+
 // ---------------------------------------------------------------- realtime
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

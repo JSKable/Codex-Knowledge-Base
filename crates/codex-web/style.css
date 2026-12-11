@@ -588,6 +588,16 @@ abbr.term:hover::after {
 .macro-toc a { color: var(--text-2); }
 .macro-toc a:hover { color: var(--accent-text); }
 .media { margin: 12px 0; }
+.blk-table-wrap { overflow-x: auto; margin: 8px 0; }
+.blk-table td, .blk-table th { white-space: pre-wrap; }
+.file-chip { display: flex; align-items: center; gap: 8px; padding: 8px 12px; margin: 6px 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: inherit; text-decoration: none; max-width: 480px; }
+.file-chip:hover { background: var(--hover); }
+.import-modal { max-width: 560px; }
+.import-help { background: var(--hover); border-radius: 10px; padding: 10px 12px; white-space: pre-line; }
+.import-pick { max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; padding: 4px 0; font-weight: 400; color: var(--text); }
+.import-pick-row { padding: 5px 10px; cursor: pointer; }
+.import-pick-row:hover { background: var(--hover); }
+.import-counts { margin: 8px 0 12px 18px; }
 .media img { max-width: 100%; border-radius: 12px; display: block; border: 1px solid var(--border); }
 .media figcaption { font-size: 13px; color: var(--muted); text-align: center; margin-top: 6px; }
 .video-card { margin: 12px 0; border-radius: 14px; overflow: hidden; background: #000; border: 1px solid var(--border); }

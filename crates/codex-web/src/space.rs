@@ -10,6 +10,7 @@ pub fn SpaceView(id: String) -> impl IntoView {
     let archived = RwSignal::new(Vec::<PageMeta>::new());
     let members = RwSignal::new(Vec::<SpaceMember>::new());
     let tab = RwSignal::new("pages".to_string());
+    let importing = RwSignal::new(false);
     let filter = RwSignal::new("all".to_string());
     let sid = StoredValue::new(id.clone());
     let load = move || {
@@ -53,12 +54,23 @@ pub fn SpaceView(id: String) -> impl IntoView {
                         <Show when=can_edit>
                             {
                                 let sid = sid2.clone();
-                                view! { <button class="btn primary" on:click=move |_| c.new_page.set(Some((sid.clone(), None)))><Icon name="plus"/>"Create"</button> }
+                                view! {
+                                    <div class="row gap">
+                                        <button class="btn" title="Import pages from Notion and other tools" on:click=move |_| importing.set(true)><Icon name="upload"/>"Import"</button>
+                                        <button class="btn primary" on:click=move |_| c.new_page.set(Some((sid.clone(), None)))><Icon name="plus"/>"Create"</button>
+                                    </div>
+                                }
                             }
                         </Show>
                     </div>
                 }
             })}
+            <Show when=move || importing.get()>
+                <crate::import::ImportModal
+                    space_id=sid.get_value()
+                    pages=Signal::derive(move || pages.get())
+                    on_close=Callback::new(move |_| { importing.set(false); load(); })/>
+            </Show>
             <div class="tabs">
                 {[("pages", "Content"), ("members", "People & access"), ("archive", "Archive"), ("settings", "Settings")].into_iter().map(|(k, l)| view! {
                     <button class="tab" class:active=move || tab.get() == k on:click=move |_| tab.set(k.into())>{l}</button>

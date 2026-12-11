@@ -445,7 +445,10 @@ pub fn sanitize_inline(html: &str) -> String {
         } else if name == "a" {
             let href = extract_attr(body, "href").unwrap_or_default();
             let safe = href.starts_with("http://") || href.starts_with("https://") || href.starts_with("#/") || href.starts_with("mailto:");
-            if safe {
+            if safe && href.starts_with("#/") {
+                // in-app link (e.g. to another page): stay in the same tab
+                out.push_str(&format!("<a href=\"{}\">", codex_core::text::escape_html(&href)));
+            } else if safe {
                 out.push_str(&format!(
                     "<a href=\"{}\" target=\"_blank\" rel=\"noopener\">",
                     codex_core::text::escape_html(&href)

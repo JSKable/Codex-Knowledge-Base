@@ -155,6 +155,12 @@ pub async fn upload(blob: &web_sys::Blob, name: &str, mime: &str, space: Option<
     handle(req.send().await).await
 }
 
+/// POST a file's raw bytes to an API path and parse the JSON reply.
+pub async fn post_blob<T: DeserializeOwned>(path: &str, blob: &web_sys::Blob) -> Result<T, String> {
+    let req = auth(Request::post(&url(path))).header("Content-Type", "application/octet-stream").body(JsValue::from(blob.clone())).map_err(|e| e.to_string())?;
+    handle(req.send().await).await
+}
+
 pub fn enc(s: &str) -> String {
     js_sys::encode_uri_component(s).as_string().unwrap_or_default()
 }

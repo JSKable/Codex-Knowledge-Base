@@ -118,6 +118,16 @@ impl AppCtx {
         self.toast("ok", e);
     }
 
+    /// Whether AI features are enabled for the workspace (tracked; re-renders when an admin
+    /// flips the setting). Older servers never send `ai_off`, so AI stays visible for them.
+    pub fn ai_enabled(&self) -> bool {
+        self.info.with(|i| !i.flags.iter().any(|f| f == "ai_off"))
+    }
+
+    pub fn ai_enabled_untracked(&self) -> bool {
+        self.info.with_untracked(|i| !i.flags.iter().any(|f| f == "ai_off"))
+    }
+
     pub fn me(&self) -> User {
         self.user.get_untracked().unwrap_or_default()
     }

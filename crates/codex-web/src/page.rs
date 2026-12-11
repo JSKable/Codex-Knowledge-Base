@@ -525,7 +525,7 @@ fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Call
                 <button class="menu-item" on:click=convert><Icon name="refresh"/>{if kind == "live" { "Convert to structured page" } else { "Convert to live doc" }}</button>
             })}
             {(can_edit && kind != "database").then(|| view! { <button class="menu-item" on:click=move |_| { close.run(()); recorder.set(true); }><Icon name="video"/>"Record video message"</button> })}
-            <button class="menu-item" on:click=summarize><Icon name="sparkles"/>"Summarize with AI"</button>
+            {ctx().ai_enabled_untracked().then(|| view! { <button class="menu-item" on:click=summarize><Icon name="sparkles"/>"Summarize with AI"</button> })}
             <button class="menu-item" on:click=move |_| { close.run(()); panel.set(Panel::Tasks); }><Icon name="check"/>"Linked tasks"</button>
             <button class="menu-item" on:click=embed_link><Icon name="code"/>"Copy embed link"</button>
             {is_doc.then(|| view! { <button class="menu-item" on:click=export_md><Icon name="file"/>"Export as Markdown"</button> })}

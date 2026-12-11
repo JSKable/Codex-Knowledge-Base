@@ -281,7 +281,12 @@ pub const SLASH: &[SlashItem] = &[
 
 pub fn slash_filtered(filter: &str) -> Vec<&'static SlashItem> {
     let f = filter.to_lowercase();
-    SLASH.iter().filter(|s| f.is_empty() || s.label.to_lowercase().contains(&f) || s.key.contains(&f)).collect()
+    let ai = ctx().ai_enabled_untracked();
+    SLASH
+        .iter()
+        .filter(|s| ai || !s.key.starts_with("ai-"))
+        .filter(|s| f.is_empty() || s.label.to_lowercase().contains(&f) || s.key.contains(&f))
+        .collect()
 }
 
 /// Convert "# Heading\n- item\n…" text into blocks.
@@ -958,33 +963,35 @@ fn FormatToolbar(ed: Ed) -> impl IntoView {
                             Ok(())
                         });
                     }))}
-                    {btn("✨", "Improve writing with AI", Box::new(move || {
-                        let q = selected_text();
-                        if q.trim().is_empty() { return; }
-                        spawn(async move {
-                            let r: AiResp = api::post("/api/ai", &AiReq { op: "improve".into(), text: q, ..Default::default() }).await?;
-                            exec("insertText", &r.text);
-                            Ok(())
-                        });
-                    }))}
-                    {btn("📊", "Turn numbers into a chart", Box::new(move || {
-                        let q = selected_text();
-                        let Some(b) = block_of_selection() else { return };
-                        spawn(async move {
-                            let r: AiResp = api::post("/api/ai", &AiReq { op: "chart".into(), text: q, ..Default::default() }).await?;
-                            ed.insert_after(Some(&b), "chart", "", r.data);
-                            Ok(())
-                        });
-                    }))}
-                    {btn("🔀", "Turn steps into a flow diagram", Box::new(move || {
-                        let q = selected_text();
-                        let Some(b) = block_of_selection() else { return };
-                        spawn(async move {
-                            let r: AiResp = api::post("/api/ai", &AiReq { op: "flow".into(), text: q, ..Default::default() }).await?;
-                            ed.insert_after(Some(&b), "flow", "", r.data);
-                            Ok(())
-                        });
-                    }))}
+                    {ctx().ai_enabled().then(|| view! {
+                        {btn("✨", "Improve writing with AI", Box::new(move || {
+                            let q = selected_text();
+                            if q.trim().is_empty() { return; }
+                            spawn(async move {
+                                let r: AiResp = api::post("/api/ai", &AiReq { op: "improve".into(), text: q, ..Default::default() }).await?;
+                                exec("insertText", &r.text);
+                                Ok(())
+                            });
+                        }))}
+                        {btn("📊", "Turn numbers into a chart", Box::new(move || {
+                            let q = selected_text();
+                            let Some(b) = block_of_selection() else { return };
+                            spawn(async move {
+                                let r: AiResp = api::post("/api/ai", &AiReq { op: "chart".into(), text: q, ..Default::default() }).await?;
+                                ed.insert_after(Some(&b), "chart", "", r.data);
+                                Ok(())
+                            });
+                        }))}
+                        {btn("🔀", "Turn steps into a flow diagram", Box::new(move || {
+                            let q = selected_text();
+                            let Some(b) = block_of_selection() else { return };
+                            spawn(async move {
+                                let r: AiResp = api::post("/api/ai", &AiReq { op: "flow".into(), text: q, ..Default::default() }).await?;
+                                ed.insert_after(Some(&b), "flow", "", r.data);
+                                Ok(())
+                            });
+                        }))}
+                    })}
                 </div>
             }
         })}

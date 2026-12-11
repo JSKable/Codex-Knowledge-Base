@@ -7,6 +7,8 @@ use codex_core::{text::*, *};
 use rusqlite::params;
 use serde_json::{json, Value};
 
+pub const AI_OFF: &str = "AI features are turned off for this workspace";
+
 fn section_split(blocks: &[Block]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![(String::new(), String::new())];
     for b in blocks {
@@ -58,7 +60,12 @@ fn page_blocks_checked(st: &S, user: &User, page_id: &str) -> Result<(String, Ve
 }
 
 pub async fn run(State(st): State<S>, a: Auth, Json(req): Json<AiReq>) -> R<AiResp> {
-    let claude = st.cfg.anthropic_key.is_some();
+    let ai_on = st.settings().ai_enabled;
+    // With AI turned off, only glossary/document lookups for "define" still work.
+    if !ai_on && req.op != "define" {
+        return Err(forbidden(AI_OFF));
+    }
+    let claude = ai_on && st.cfg.anthropic_key.is_some();
     let provider = if claude { format!("Claude · {}", st.cfg.ai_model) } else { "Codex local engine".to_string() };
     let mut resp = AiResp { provider: provider.clone(), data: Value::Null, ..Default::default() };
     // the research agent ships to the preview/canary release rings first

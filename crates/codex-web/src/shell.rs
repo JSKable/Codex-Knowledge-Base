@@ -70,7 +70,9 @@ pub fn Sidebar() -> impl IntoView {
             <nav class="nav">
                 <NavItem href="#/" icon="home" label="Home" active=is(|r| matches!(r, Route::Home))/>
                 <NavItem href="#/portal" icon="grid" label="Portal" active=is(|r| matches!(r, Route::Portal))/>
-                <NavItem href="#/ai" icon="sparkles" label="Ask AI" active=is(|r| matches!(r, Route::Ai(_)))/>
+                <Show when=move || c.ai_enabled()>
+                    <NavItem href="#/ai" icon="sparkles" label="Ask AI" active=is(|r| matches!(r, Route::Ai(_)))/>
+                </Show>
                 <NavItem href="#/glossary" icon="book" label="Glossary" active=is(|r| matches!(r, Route::Glossary))/>
                 <Show when=is_admin>
                     <NavItem href="#/analytics" icon="chart" label="Analytics" active=is(|r| matches!(r, Route::Analytics))/>
@@ -277,7 +279,9 @@ pub fn Topbar() -> impl IntoView {
                 </Show>
             </div>
             <div class="topbar-right">
-                <button class="btn ghost sm ai-btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/><span>"Ask AI"</span></button>
+                <Show when=move || c.ai_enabled()>
+                    <button class="btn ghost sm ai-btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/><span>"Ask AI"</span></button>
+                </Show>
                 <button class="icon-btn ghost" title="Toggle theme" on:click=move |_| c.theme.update(|t| *t = if t == "dark" { "light".into() } else { "dark".into() })>
                     {move || if c.theme.get() == "dark" { view! { <Icon name="sun"/> }.into_any() } else { view! { <Icon name="moon"/> }.into_any() }}
                 </button>

@@ -47,7 +47,7 @@ pub fn Palette() -> impl IntoView {
     let items = Memo::new(move |_| {
         let text = q.get();
         let mut v: Vec<Item> = vec![];
-        if !text.trim().is_empty() {
+        if !text.trim().is_empty() && c.ai_enabled() {
             v.push(Item { icon: "✨".into(), title: format!("Ask AI: “{}”", text.trim()), sub: "Answer from your knowledge base".into(), href: format!("#/ai?q={}", api::enc(text.trim())) });
         }
         for h in hits.get().into_iter().take(8) {
@@ -56,7 +56,11 @@ pub fn Palette() -> impl IntoView {
         if !text.trim().is_empty() {
             v.push(Item { icon: "🔎".into(), title: format!("See all results for “{}”", text.trim()), sub: "Full search with filters".into(), href: format!("#/search?q={}", api::enc(text.trim())) });
         } else {
+            let ai = c.ai_enabled();
             for (i, t, h) in [("🏠", "Go to Home", "#/"), ("🧭", "Open Portal", "#/portal"), ("✨", "Ask AI", "#/ai"), ("📖", "Glossary", "#/glossary"), ("⚙️", "Settings", "#/settings")] {
+                if h == "#/ai" && !ai {
+                    continue;
+                }
                 v.push(Item { icon: i.into(), title: t.into(), sub: String::new(), href: h.into() });
             }
             for s in c.spaces.get() {
@@ -141,7 +145,9 @@ pub fn SearchPage(q: String) -> impl IntoView {
             <div class="search-bar">
                 <Icon name="search" size=18/>
                 <input class="grow" placeholder="Search everything…" prop:value=move || query.get() on:change=move |ev| query.set(event_target_value(&ev))/>
-                <a class="btn sm" href=move || format!("#/ai?q={}", api::enc(&query.get()))><Icon name="sparkles"/>"Ask AI instead"</a>
+                <Show when=move || c.ai_enabled()>
+                    <a class="btn sm" href=move || format!("#/ai?q={}", api::enc(&query.get()))><Icon name="sparkles"/>"Ask AI instead"</a>
+                </Show>
             </div>
             <div class="row gap wrap filter-row">
                 <select class="input sm" on:change=move |ev| space.set(event_target_value(&ev))>

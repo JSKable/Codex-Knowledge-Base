@@ -204,6 +204,7 @@ fn Security() -> impl IntoView {
             let v4 = v.clone();
             let v5 = v.clone();
             let v6 = v.clone();
+            let v7 = v.clone();
             view! {
                 <div class="settings-grid">
                     <div class="card">
@@ -232,6 +233,12 @@ fn Security() -> impl IntoView {
                             <input class="input" type="number" min="1" prop:value=v.public_link_max_days.to_string() on:change=move |ev| { let mut x = v5.clone(); x.public_link_max_days = event_target_value(&ev).parse().unwrap_or(30); save.run(x); }/></label>
                         <label class="toggle-row"><span class="grow">"Allow guest accounts"</span>
                             <label class="switch"><input type="checkbox" prop:checked=v.guest_access_enabled on:change=move |_| { let mut x = v6.clone(); x.guest_access_enabled = !x.guest_access_enabled; save.run(x); }/><span></span></label></label>
+                    </div>
+                    <div class="card">
+                        <h3><Icon name="sparkles"/>" AI features"</h3>
+                        <p class="muted sm">"Ask AI, page summaries, AI drafting and rewriting, AI summary columns in databases, and natural-language automation rules. When off, these are hidden for everyone and the server refuses AI requests."</p>
+                        <label class="toggle-row"><span class="grow">"Enable AI features"</span>
+                            <label class="switch"><input type="checkbox" prop:checked=v.ai_enabled on:change=move |_| { let mut x = v7.clone(); x.ai_enabled = !x.ai_enabled; save.run(x); }/><span></span></label></label>
                     </div>
                 </div>
             }

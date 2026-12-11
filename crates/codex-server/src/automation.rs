@@ -347,7 +347,7 @@ pub async fn parse(State(st): State<S>, a: Auth, Json(p): Json<ParseReq>) -> R<R
         let conn = st.db();
         parse_text(&conn, &p.text)
     };
-    if rule.actions.is_empty() && st.cfg.anthropic_key.is_some() {
+    if rule.actions.is_empty() && st.cfg.anthropic_key.is_some() && st.settings().ai_enabled {
         let sys = "Convert the instruction into JSON: {\"trigger\": one of page_created|page_updated|page_published|comment_added|label_added|row_created|schedule, \"conditions\": [{\"field\": space|label|title_contains|kind|status|stale_days|text_contains, \"value\": string}], \"actions\": [{\"kind\": notify|add_label|remove_label|archive|publish|webhook|move, \"value\": string}]}. notify value is author|admins|watchers|<handle>. Output JSON only.";
         if let Ok(txt) = ai::claude(&st, sys, &p.text, 2000).await {
             let start = txt.find('{').unwrap_or(0);

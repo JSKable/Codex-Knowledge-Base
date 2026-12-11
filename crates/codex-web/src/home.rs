@@ -66,7 +66,9 @@ pub fn Home() -> impl IntoView {
                 </div>
                 <div class="hero-actions">
                     <button class="btn primary" on:click=quick("page")><Icon name="plus"/>"New"</button>
-                    <button class="btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/>"Ask AI"</button>
+                    <Show when=move || ctx().ai_enabled()>
+                        <button class="btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/>"Ask AI"</button>
+                    </Show>
                 </div>
             </div>
             {move || data.get().map(|d| {

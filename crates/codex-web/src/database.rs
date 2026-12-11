@@ -513,7 +513,7 @@ fn Cell(db: DbCtx, row: DbRow, prop: DbProp) -> impl IntoView {
             view! {
                 <div class="cell-ai">
                     <span class="ai-text" title=s.clone()>{if s.is_empty() { "—".to_string() } else { s.clone() }}</span>
-                    {edit.then(|| view! {
+                    {(edit && ctx().ai_enabled_untracked()).then(|| view! {
                         <button class="icon-btn xs" title="Regenerate summary" class:spin=move || busy.get() on:click=move |_| {
                             busy.set(true);
                             let (id, rid) = (db.id.get_value(), rid.get_value());
@@ -777,7 +777,7 @@ fn AddProp(db: DbCtx, on_close: Callback<()>) -> impl IntoView {
                 <h3>"New property"</h3>
                 <label class="field">"Name"<input class="input" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/></label>
                 <div class="kind-grid">
-                    {PROP_KINDS.iter().map(|(k, l)| view! {
+                    {PROP_KINDS.iter().filter(|(k, _)| *k != "ai_summary" || ctx().ai_enabled_untracked()).map(|(k, l)| view! {
                         <button class="kind-opt" class:active=move || kind.get() == *k on:click=move |_| kind.set(k.to_string())><span class="prop-icon">{prop_icon(k)}</span>{*l}</button>
                     }).collect_view()}
                 </div>

@@ -136,7 +136,7 @@ fn SpaceTree(space: Space) -> impl IntoView {
     let active = move || matches!(c.route.get(), Route::Space(ref x) if *x == sid5);
     view! {
         <div class="space">
-            <div class="space-row" class:active=active>
+            <div class="space-row" class:active=active data-space=can_create.then(|| sid.clone())>
                 <button class="twisty" on:click=toggle>
                     <span class="chev" class:open=move || open.get()><Icon name="chev-right" size=12/></span>
                 </button>
@@ -182,41 +182,31 @@ fn TreeNode(page: PageMeta, all: Vec<PageMeta>, depth: usize, can_create: bool) 
     let open = RwSignal::new(api::store_get(&key).map(|v| v == "1").unwrap_or(depth == 0));
     let id2 = id.clone();
     let active = move || matches!(c.route.get(), Route::Page { id: ref x, .. } if *x == id2);
-    let drag_over = RwSignal::new(false);
     let id_drag = id.clone();
     let id_drop = id.clone();
+    let space_drop = page.space_id.clone();
+    let drag_label = format!("{} {}", page_icon(&page), page.title);
     let space_id = page.space_id.clone();
     let id_new = id.clone();
     let all2 = all.clone();
     let id_kids = id.clone();
     view! {
         <div class="tree-node">
-            <div class="tree-row" class:active=active class:drag-over=move || drag_over.get()
+            <div class="tree-row" class:active=active
                 style=format!("padding-left:{}px", 8 + depth * 14)
-                draggable="true"
-                on:dragstart=move |ev| {
-                    if let Some(dt) = ev.data_transfer() { let _ = dt.set_data("text/codex-page", &id_drag); }
-                }
-                on:dragover=move |ev| { ev.prevent_default(); drag_over.set(true); }
-                on:dragleave=move |_| drag_over.set(false)
-                on:drop=move |ev| {
-                    ev.prevent_default();
-                    drag_over.set(false);
-                    let Some(src) = ev.data_transfer().and_then(|dt| dt.get_data("text/codex-page").ok()) else { return };
-                    if src.is_empty() || src == id_drop { return; }
-                    let target = id_drop.clone();
-                    spawn(async move {
-                        let _: PageMeta = api::put(&format!("/api/pages/{src}"), &serde_json::json!({ "parent_id": target })).await?;
-                        ctx().tree_rev.update(|v| *v += 1);
-                        ctx().ok("Page moved");
-                        Ok(())
-                    });
+                data-page=can_create.then(|| id_drag.clone())
+                data-space=can_create.then(|| space_drop.clone())
+                data-open=move || (open.get() && has_kids).then_some("")
+                on:pointerdown=move |ev| {
+                    if can_create {
+                        crate::tree_dnd::begin(&ev, &id_drop, &drag_label);
+                    }
                 }
             >
                 <button class="twisty" on:click=move |_| { open.update(|o| *o = !*o); api::store_set(&key, if open.get_untracked() { "1" } else { "0" }); }>
                     {has_kids.then(|| view! { <span class="chev" class:open=move || open.get()><Icon name="chev-right" size=12/></span> })}
                 </button>
-                <a class="tree-link" href=format!("#/page/{}", id)>
+                <a class="tree-link" draggable="false" href=format!("#/page/{}", id)>
                     <span class="page-icon">{page_icon(&page)}</span>
                     <span class="truncate">{page.title.clone()}</span>
                     {page.restricted.then(|| view! { <span class="lock" title="Restricted"><Icon name="lock" size=11/></span> })}

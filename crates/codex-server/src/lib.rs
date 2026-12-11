@@ -190,6 +190,8 @@ pub fn router(state: S) -> Router {
         // import from other platforms
         .route("/api/import/sources", get(import::sources))
         .route("/api/import/{source}", post(import::run))
+        .route("/api/import/{source}/items", post(import::remote_list))
+        .route("/api/import/{source}/fetch", post(import::remote_run))
         // discovery
         .route("/api/search", get(search::search))
         .route("/api/home", get(hm::home))

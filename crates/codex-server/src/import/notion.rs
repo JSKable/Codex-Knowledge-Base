@@ -26,6 +26,7 @@ impl Importer for NotionImporter {
             description: "Pages, subpages, databases, images and attachments from a Notion export.".into(),
             accept: ".zip,.md,.csv".into(),
             help: "In Notion, open the ••• menu on a page (or Settings → Export all workspace content), choose Export, pick \"Markdown & CSV\" and turn on \"Include subpages\". Upload the .zip you get, without unzipping it.".into(),
+            mode: "file".into(),
         }
     }
 
@@ -329,7 +330,7 @@ fn parse_csv_table(data: &[u8]) -> Table {
             r
         })
         .collect();
-    Table { columns, rows }
+    Table { columns, rows, kinds: vec![] }
 }
 
 /// RFC 4180 CSV: quoted fields, doubled quotes, newlines inside quotes, CRLF.

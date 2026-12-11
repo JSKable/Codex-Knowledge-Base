@@ -4,10 +4,14 @@
 //! platform-neutral [`ImportTree`] (pages, databases, files and the links between them).
 //! [`write_tree`] then writes any tree into a space the same way, so adding a platform
 //! only means writing a parser. Notion's "Markdown & CSV" export is the first one.
+//!
+//! Platforms with an API (Notion again, as "notion-api") work the same way but in two
+//! steps: list what the token can see, then fetch the chosen items into an `ImportTree`.
 
 pub mod archive;
 pub mod markdown;
 pub mod notion;
+pub mod notion_api;
 
 use crate::{api_pages, common::*, db, search, S};
 use axum::{
@@ -15,7 +19,7 @@ use axum::{
     extract::{Path, Query, State},
     Json,
 };
-use codex_core::{ImportReport, ImportSource, User};
+use codex_core::{ImportReport, ImportSource, RemoteImportReq, RemoteItem, RemoteListReq, User};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -32,9 +36,14 @@ pub trait Importer: Send + Sync {
     fn parse(&self, file_name: &str, bytes: &[u8]) -> Result<ImportTree, String>;
 }
 
-/// All available importers. Add new platforms here.
+/// All available file importers. Add new platforms here.
 pub fn registry() -> Vec<Box<dyn Importer>> {
     vec![Box::new(notion::NotionImporter)]
+}
+
+/// Importers that connect to a platform's API with a token (see `remote_list`/`remote_run`).
+pub fn remote_sources() -> Vec<ImportSource> {
+    vec![notion_api::info()]
 }
 
 pub fn find(id: &str) -> Option<Box<dyn Importer>> {
@@ -81,6 +90,8 @@ pub struct Table {
     /// Column names; the first column is the row title.
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// Codex property type per column when the source knows it ("" or missing = infer).
+    pub kinds: Vec<String>,
 }
 
 /// A block in Codex terms (see `codex_core::Block`). `text` is inline HTML whose links may
@@ -113,7 +124,56 @@ pub struct ImportFile {
 // ------------------------------------------------------------------ HTTP
 
 pub async fn sources(_a: Auth) -> R<Vec<ImportSource>> {
-    Ok(Json(registry().iter().map(|i| i.info()).collect()))
+    let mut list: Vec<ImportSource> = registry().iter().map(|i| i.info()).collect();
+    list.extend(remote_sources());
+    Ok(Json(list))
+}
+
+/// List the pages and databases a token can see.
+pub async fn remote_list(State(st): State<S>, _a: Auth, Path(source): Path<String>, Json(r): Json<RemoteListReq>) -> R<Vec<RemoteItem>> {
+    let token = r.token.trim().to_string();
+    if token.is_empty() {
+        return Err(bad("Paste your API token first"));
+    }
+    match source.as_str() {
+        "notion-api" => Ok(Json(notion_api::list(&st.http, &token).await.map_err(bad)?)),
+        _ => Err(bad("Unknown import source")),
+    }
+}
+
+/// Fetch the chosen items through the platform's API and write them into a space.
+pub async fn remote_run(State(st): State<S>, a: Auth, Path(source): Path<String>, Json(r): Json<RemoteImportReq>) -> R<ImportReport> {
+    let parent = r.parent_id.clone().filter(|p| !p.is_empty());
+    {
+        let conn = st.db();
+        check_target(&conn, &a.user, &r.space_id, parent.as_deref())?;
+    }
+    if r.items.is_empty() {
+        return Err(bad("Choose at least one page to import"));
+    }
+    let token = r.token.trim().to_string();
+    let (tree, name) = match source.as_str() {
+        "notion-api" => (notion_api::fetch(&st.http, &token, &r.items).await.map_err(bad)?, notion_api::info().name),
+        _ => return Err(bad("Unknown import source")),
+    };
+    let st2 = st.clone();
+    let report = tokio::task::spawn_blocking(move || -> Result<ImportReport, AppError> {
+        let opts = WriteOpts { space_id: r.space_id, parent_id: parent, publish: r.publish, source_name: name };
+        let report = write_tree(&st2, &a.user, &opts, tree)?;
+        let conn = st2.db();
+        audit(
+            &conn,
+            &a.user.id,
+            &format!("import.{source}"),
+            &opts.space_id,
+            &format!("{} pages, {} databases, {} files", report.pages, report.databases, report.files),
+            &a.ip,
+        );
+        Ok(report)
+    })
+    .await
+    .map_err(|e| bad(format!("Import failed: {e}")))??;
+    Ok(Json(report))
 }
 
 #[derive(Deserialize)]
@@ -406,6 +466,24 @@ pub fn resolve_links(html: &str, ids: &HashMap<String, String>) -> String {
     out.replace("<a >", "<a>")
 }
 
+/// Select options for a column whose type the source declared.
+fn options_for(kind: &str, values: &[&str]) -> Value {
+    if kind != "select" && kind != "multi" {
+        return json!({});
+    }
+    let mut distinct: Vec<String> = vec![];
+    for v in values {
+        let items = if kind == "multi" { split_multi(v) } else { vec![v.trim().to_string()] };
+        for it in items {
+            if !it.is_empty() && !distinct.contains(&it) {
+                distinct.push(it);
+            }
+        }
+    }
+    let opts: Vec<Value> = distinct.iter().enumerate().map(|(i, n)| json!({"name": n, "color": COLORS[i % COLORS.len()]})).collect();
+    json!({ "options": opts })
+}
+
 const COLORS: &[&str] = &["blue", "green", "yellow", "purple", "red", "gray"];
 
 /// Create typed properties for a table and insert its rows. Returns the row count.
@@ -414,7 +492,14 @@ fn write_database(conn: &Connection, db_id: &str, t: &Table, user: &str) -> Resu
     let mut kinds = vec![];
     for (i, name) in t.columns.iter().enumerate() {
         let col: Vec<&str> = t.rows.iter().map(|r| r.get(i).map(|s| s.as_str()).unwrap_or("")).collect();
-        let (kind, options) = if i == 0 { ("title".to_string(), json!({})) } else { infer_column(&col) };
+        let declared = t.kinds.get(i).map(|k| k.as_str()).unwrap_or("");
+        let (kind, options) = if i == 0 {
+            ("title".to_string(), json!({}))
+        } else if declared.is_empty() {
+            infer_column(&col)
+        } else {
+            (declared.to_string(), options_for(declared, &col))
+        };
         let pid = db::uid();
         let name = if name.trim().is_empty() { format!("Column {}", i + 1) } else { name.trim().to_string() };
         conn.execute(

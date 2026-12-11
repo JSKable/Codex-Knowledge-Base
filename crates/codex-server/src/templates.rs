@@ -215,6 +215,7 @@ pub fn ensure_settings(conn: &Connection) {
         ("public_links_enabled", "true"),
         ("public_link_max_days", "30"),
         ("guest_access_enabled", "true"),
+        ("ai_enabled", "true"),
     ];
     for (k, v) in defaults {
         if db::get_setting(conn, k).is_none() {

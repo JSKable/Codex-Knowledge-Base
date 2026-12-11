@@ -108,6 +108,27 @@ struct Turn {
 #[component]
 pub fn AiPage(q: String) -> impl IntoView {
     let c = ctx();
+    move || {
+        if c.ai_enabled() {
+            view! { <AiChat q=q.clone()/> }.into_any()
+        } else {
+            view! {
+                <div class="page-wrap">
+                    <div class="empty">
+                        <Icon name="sparkles" size=26/>
+                        <h2>"AI features are turned off"</h2>
+                        <p class="muted">"A workspace admin has turned off AI features. Search and the glossary still work as usual."</p>
+                    </div>
+                </div>
+            }
+            .into_any()
+        }
+    }
+}
+
+#[component]
+fn AiChat(q: String) -> impl IntoView {
+    let c = ctx();
     let mode = RwSignal::new("ask".to_string());
     let input = RwSignal::new(q.clone());
     let turns = RwSignal::new(Vec::<Turn>::new());

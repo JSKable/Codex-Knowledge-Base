@@ -579,6 +579,14 @@ pub struct OrgSettings {
     pub public_links_enabled: bool,
     pub public_link_max_days: i64,
     pub guest_access_enabled: bool,
+    /// Workspace-wide switch for AI features (Ask AI, summaries, drafting, AI database
+    /// columns, natural-language automations). On unless an admin turns it off.
+    #[serde(default = "ai_enabled_default")]
+    pub ai_enabled: bool,
+}
+
+fn ai_enabled_default() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

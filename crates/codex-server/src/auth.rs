@@ -88,6 +88,11 @@ pub async fn info(State(st): State<S>) -> R<ServerInfo> {
             if s.sso_enforced {
                 f.push("sso_enforced".to_string());
             }
+            // Clients hide AI entry points when this flag is present. Expressed as an "off"
+            // flag so clients talking to older servers keep AI visible.
+            if !s.ai_enabled {
+                f.push("ai_off".to_string());
+            }
             f
         },
     }))

@@ -369,7 +369,7 @@ pub fn refresh_summaries(st: &S, conn: &Connection, rid: &str) {
     let Ok(mut row) = load_row(conn, rid) else { return };
     let props = load_props(conn, &row.db_id);
     let sum_props: Vec<String> = props.iter().filter(|p| p.kind == "ai_summary").map(|p| p.id.clone()).collect();
-    if sum_props.is_empty() {
+    if sum_props.is_empty() || !st.settings().ai_enabled {
         return;
     }
     let text = row_text(conn, &row, &props);
@@ -438,6 +438,9 @@ pub async fn delete_row(State(st): State<S>, a: Auth, Path((id, rid)): Path<(Str
 }
 
 pub async fn summarize_row(State(st): State<S>, a: Auth, Path((id, rid)): Path<(String, String)>) -> R<DbRow> {
+    if !st.settings().ai_enabled {
+        return Err(forbidden(crate::api_ai::AI_OFF));
+    }
     let conn = st.db();
     require_edit(&conn, &a.user, &id)?;
     refresh_summaries(&st, &conn, &rid);

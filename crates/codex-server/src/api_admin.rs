@@ -27,6 +27,7 @@ pub fn load_settings(conn: &Connection) -> OrgSettings {
         public_links_enabled: get(conn, "public_links_enabled"),
         public_link_max_days: get(conn, "public_link_max_days"),
         guest_access_enabled: get(conn, "guest_access_enabled"),
+        ai_enabled: get(conn, "ai_enabled"),
     }
 }
 
@@ -121,9 +122,16 @@ pub async fn get_settings(State(st): State<S>, a: Auth) -> R<OrgSettings> {
     Ok(Json(s))
 }
 
-pub async fn put_settings(State(st): State<S>, a: Auth, Json(mut s): Json<OrgSettings>) -> R<OrgSettings> {
+pub async fn put_settings(State(st): State<S>, a: Auth, Json(body): Json<Value>) -> R<OrgSettings> {
     require_admin(&a)?;
     let old = st.settings();
+    // Clients built before a setting existed (e.g. an older mobile app) omit it; keep the
+    // stored value instead of resetting it to the default.
+    let omits_ai = body.get("ai_enabled").is_none();
+    let mut s: OrgSettings = serde_json::from_value(body).map_err(|e| bad(format!("Invalid settings: {e}")))?;
+    if omits_ai {
+        s.ai_enabled = old.ai_enabled;
+    }
     if s.oidc_client_secret == "••••••••" {
         s.oidc_client_secret = old.oidc_client_secret.clone();
     }
@@ -158,6 +166,7 @@ pub async fn put_settings(State(st): State<S>, a: Auth, Json(mut s): Json<OrgSet
     put("public_links_enabled", json!(s.public_links_enabled));
     put("public_link_max_days", json!(s.public_link_max_days.max(1)));
     put("guest_access_enabled", json!(s.guest_access_enabled));
+    put("ai_enabled", json!(s.ai_enabled));
     // record what changed, without secrets
     let mut changed = vec![];
     if old.ip_allowlist != s.ip_allowlist {
@@ -174,6 +183,9 @@ pub async fn put_settings(State(st): State<S>, a: Auth, Json(mut s): Json<OrgSet
     }
     if old.public_links_enabled != s.public_links_enabled {
         changed.push(format!("public_links={}", s.public_links_enabled));
+    }
+    if old.ai_enabled != s.ai_enabled {
+        changed.push(format!("ai_enabled={}", s.ai_enabled));
     }
     audit(&conn, &a.user.id, "settings.update", "org", &changed.join("; "), &a.ip);
     let fresh = load_settings(&conn);

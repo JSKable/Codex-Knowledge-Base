@@ -57,6 +57,21 @@ impl Config {
         "claude-opus-5-5".into()
     }
 
+    /// A private server for unit tests, storing its data in `data_dir`.
+    #[cfg(test)]
+    pub fn for_tests(data_dir: PathBuf) -> Self {
+        Config {
+            data_dir,
+            web_dir: None,
+            bind: "127.0.0.1:0".parse().unwrap(),
+            public_url: "http://localhost".into(),
+            anthropic_key: None,
+            ai_model: Self::default_ai_model(),
+            trust_proxy: false,
+            seed_demo: false,
+        }
+    }
+
     pub fn from_env() -> Self {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let bind: SocketAddr = env("CODEX_BIND")
@@ -106,6 +121,7 @@ pub fn build_state(cfg: Config) -> anyhow_lite::Result<S> {
         seed::seed_if_empty(&conn)?;
     }
     templates::ensure_settings(&conn);
+    import::jobs::recover(&conn);
     let settings = api_admin::load_settings(&conn);
     let http = reqwest::Client::builder()
         .user_agent("Codex/0.1 (+link-preview)")
@@ -189,7 +205,9 @@ pub fn router(state: S) -> Router {
         .route("/api/media/{id}", get(api_media::fetch))
         // import from other platforms
         .route("/api/import/sources", get(import::sources))
+        .route("/api/import/jobs", get(import::job_list))
         .route("/api/import/jobs/{id}", get(import::job_status))
+        .route("/api/import/jobs/{id}/resume", post(import::job_resume))
         .route("/api/import/{source}", post(import::run))
         .route("/api/import/{source}/items", post(import::remote_list))
         .route("/api/import/{source}/fetch", post(import::remote_run))

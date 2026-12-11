@@ -13,6 +13,7 @@ pub mod jobs;
 pub mod markdown;
 pub mod notion;
 pub mod notion_api;
+pub mod sink;
 
 use crate::{api_pages, common::*, db, search, S};
 use axum::{
@@ -20,7 +21,7 @@ use axum::{
     extract::{Path, Query, State},
     Json,
 };
-use codex_core::{ImportJob, ImportReport, ImportSource, RemoteImportReq, RemoteItem, RemoteListReq, User};
+use codex_core::{ImportJob, ImportReport, ImportSource, RemoteImportReq, RemoteItem, RemoteListReq, ResumeImportReq, User};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -142,19 +143,73 @@ pub async fn remote_list(State(st): State<S>, _a: Auth, Path(source): Path<Strin
     }
 }
 
-/// Start fetching the chosen items through the platform's API. This returns at once with
-/// a job to poll (`GET /api/import/jobs/{id}`): a big import can take many minutes, and
-/// browsers and proxies drop a request that stays open that long.
-pub async fn remote_run(State(st): State<S>, a: Auth, Path(source): Path<String>, Json(r): Json<RemoteImportReq>) -> R<ImportJob> {
+/// Start importing the chosen items through the platform's API. This returns at once with
+/// a job to poll (`GET /api/import/jobs/{id}`): the import runs on the server, so it keeps
+/// going if the client closes, and it can take many minutes (Notion allows about three
+/// requests a second).
+pub async fn remote_run(
+    State(st): State<S>,
+    a: Auth,
+    Path(source): Path<String>,
+    Json(r): Json<RemoteImportReq>,
+) -> R<ImportJob> {
     let parent = r.parent_id.clone().filter(|p| !p.is_empty());
+    launch_remote(
+        st, a, source, r.token, r.space_id, parent, r.items, r.publish,
+    )
+    .map(Json)
+}
+
+/// Continue an API import that stopped (an error, or the server restarted). Pages that are
+/// already imported are skipped; the token is asked for again because it is never stored.
+pub async fn job_resume(
+    State(st): State<S>,
+    a: Auth,
+    Path(id): Path<String>,
+    Json(r): Json<ResumeImportReq>,
+) -> R<ImportJob> {
+    let old = jobs::get(&st, &id, &a.user.id).ok_or_else(not_found)?;
+    if old.status == "running" {
+        return Err(bad("This import is still running"));
+    }
+    if !old.resumable {
+        return Err(bad(
+            "This import can't be resumed. Start a new import instead.",
+        ));
+    }
+    let job = launch_remote(
+        st.clone(),
+        a,
+        old.source.clone(),
+        r.token,
+        old.space_id.clone(),
+        old.parent_id.clone(),
+        old.items.clone(),
+        old.publish,
+    )?;
+    jobs::forget(&st, &id);
+    Ok(Json(job))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_remote(
+    st: S,
+    a: Auth,
+    source: String,
+    token: String,
+    space_id: String,
+    parent: Option<String>,
+    items: Vec<RemoteItem>,
+    publish: bool,
+) -> Result<ImportJob, AppError> {
     {
         let conn = st.db();
-        check_target(&conn, &a.user, &r.space_id, parent.as_deref())?;
+        check_target(&conn, &a.user, &space_id, parent.as_deref())?;
     }
-    if r.items.is_empty() {
+    if items.is_empty() {
         return Err(bad("Choose at least one page to import"));
     }
-    let token = r.token.trim().to_string();
+    let token = token.trim().to_string();
     if token.is_empty() {
         return Err(bad("Paste your API token first"));
     }
@@ -162,54 +217,95 @@ pub async fn remote_run(State(st): State<S>, a: Auth, Path(source): Path<String>
         "notion-api" => notion_api::info().name,
         _ => return Err(bad("Unknown import source")),
     };
-    let job = jobs::start(&a.user.id);
+    busy(&space_id)?;
+    let label = summary(items.iter().map(|i| i.title.as_str()));
+    let job = jobs::start(
+        &st,
+        &a.user.id,
+        ImportJob {
+            source: source.clone(),
+            source_name: name.clone(),
+            space_id: space_id.clone(),
+            parent_id: parent.clone(),
+            label,
+            items: items.clone(),
+            publish,
+            ..Default::default()
+        },
+    );
     let job_id = job.id.clone();
     tokio::spawn(async move {
-        let result = run_remote(st, a, source, name, token, r, parent, &job_id).await;
-        match result {
-            Ok(report) => jobs::finish(&job_id, report),
-            Err(e) => jobs::fail(&job_id, e.1),
+        let progress = jobs::progress_fn(&st, &job_id);
+        let sink = sink::Sink::new(
+            st.clone(),
+            a.user.clone(),
+            space_id.clone(),
+            &source,
+            name,
+            publish,
+        );
+        match notion_api::import(sink, &st.http, &token, &items, parent, Some(progress)).await {
+            Ok(report) => {
+                record_audit(&st, &a, &source, &space_id, &report);
+                jobs::finish(&st, &job_id, report);
+            }
+            Err((e, report)) => jobs::fail(&st, &job_id, e, Some(report)),
         }
     });
-    Ok(Json(job))
+    Ok(job)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_remote(
-    st: S,
-    a: Auth,
-    source: String,
-    name: String,
-    token: String,
-    r: RemoteImportReq,
-    parent: Option<String>,
-    job_id: &str,
-) -> Result<ImportReport, AppError> {
-    let progress = jobs::progress_fn(job_id);
-    let tree = notion_api::fetch(&st.http, &token, &r.items, Some(progress)).await.map_err(bad)?;
-    jobs::step(job_id, "Saving pages");
-    let st2 = st.clone();
-    tokio::task::spawn_blocking(move || -> Result<ImportReport, AppError> {
-        let opts = WriteOpts { space_id: r.space_id, parent_id: parent, publish: r.publish, source_name: name };
-        let report = write_tree(&st2, &a.user, &opts, tree)?;
-        let conn = st2.db();
-        audit(
-            &conn,
-            &a.user.id,
-            &format!("import.{source}"),
-            &opts.space_id,
-            &format!("{} pages, {} databases, {} files", report.pages, report.databases, report.files),
-            &a.ip,
-        );
-        Ok(report)
-    })
-    .await
-    .map_err(|e| bad(format!("Import failed: {e}")))?
+/// One import at a time per space.
+fn busy(space_id: &str) -> Result<(), AppError> {
+    match jobs::running_in_space(space_id) {
+        Some(j) => Err(bad(format!(
+            "Another import into this space is still running ({}). Wait for it to finish, then try again.",
+            j.label
+        ))),
+        None => Ok(()),
+    }
 }
 
-/// Poll an import started by `remote_run`. Only the user who started it can see it.
-pub async fn job_status(_st: State<S>, a: Auth, Path(id): Path<String>) -> R<ImportJob> {
-    jobs::get(&id, &a.user.id).map(Json).ok_or_else(not_found)
+fn summary<'a>(titles: impl Iterator<Item = &'a str>) -> String {
+    let all: Vec<&str> = titles
+        .map(|t| if t.is_empty() { "Untitled" } else { t })
+        .collect();
+    match all.len() {
+        0 => String::new(),
+        1..=3 => all.join(", "),
+        n => format!("{}, and {} more", all[..2].join(", "), n - 2),
+    }
+}
+
+fn record_audit(st: &S, a: &Auth, source: &str, space_id: &str, report: &ImportReport) {
+    let conn = st.db();
+    let mut what = format!(
+        "{} pages, {} databases, {} files",
+        report.pages, report.databases, report.files
+    );
+    if report.skipped > 0 {
+        what.push_str(&format!(", {} already imported", report.skipped));
+    }
+    audit(
+        &conn,
+        &a.user.id,
+        &format!("import.{source}"),
+        space_id,
+        &what,
+        &a.ip,
+    );
+}
+
+/// Poll an import. Only the user who started it can see it.
+pub async fn job_status(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<ImportJob> {
+    jobs::get(&st, &id, &a.user.id)
+        .map(Json)
+        .ok_or_else(not_found)
+}
+
+/// The user's recent imports, from any client.
+pub async fn job_list(State(st): State<S>, a: Auth) -> R<Vec<ImportJob>> {
+    Ok(Json(jobs::list(&st, &a.user.id)))
 }
 
 #[derive(Deserialize)]
@@ -224,40 +320,73 @@ pub struct ImportQ {
     publish: Option<bool>,
 }
 
-pub async fn run(State(st): State<S>, a: Auth, Path(source): Path<String>, Query(q): Query<ImportQ>, body: Bytes) -> R<ImportReport> {
+/// Import an uploaded export. The upload is the only part tied to the client: once it has
+/// arrived the import runs on the server as a background job, like API imports.
+pub async fn run(
+    State(st): State<S>,
+    a: Auth,
+    Path(source): Path<String>,
+    Query(q): Query<ImportQ>,
+    body: Bytes,
+) -> R<ImportJob> {
     let importer = find(&source).ok_or_else(|| bad("Unknown import source"))?;
     if body.is_empty() {
         return Err(bad("Choose a file to import"));
     }
+    let parent = q.parent.clone().filter(|p| !p.is_empty());
     // Check access before doing any parsing work.
     {
         let conn = st.db();
-        check_target(&conn, &a.user, &q.space, q.parent.as_deref())?;
+        check_target(&conn, &a.user, &q.space, parent.as_deref())?;
     }
-    let st2 = st.clone();
-    let report = tokio::task::spawn_blocking(move || -> Result<ImportReport, AppError> {
-        let tree = importer.parse(q.name.as_deref().unwrap_or(""), &body).map_err(bad)?;
-        let opts = WriteOpts {
-            space_id: q.space,
-            parent_id: q.parent.filter(|p| !p.is_empty()),
+    busy(&q.space)?;
+    let info = importer.info();
+    let file_name = q.name.clone().unwrap_or_default();
+    let job = jobs::start(
+        &st,
+        &a.user.id,
+        ImportJob {
+            source: info.id.clone(),
+            source_name: info.name.clone(),
+            space_id: q.space.clone(),
+            parent_id: parent.clone(),
+            label: if file_name.is_empty() {
+                info.name.clone()
+            } else {
+                file_name.clone()
+            },
             publish: q.publish.unwrap_or(true),
-            source_name: importer.info().name,
-        };
-        let report = write_tree(&st2, &a.user, &opts, tree)?;
-        let conn = st2.db();
-        audit(
-            &conn,
-            &a.user.id,
-            &format!("import.{}", importer.info().id),
-            &opts.space_id,
-            &format!("{} pages, {} databases, {} files", report.pages, report.databases, report.files),
-            &a.ip,
-        );
-        Ok(report)
-    })
-    .await
-    .map_err(|e| bad(format!("Import failed: {e}")))??;
-    Ok(Json(report))
+            ..Default::default()
+        },
+    );
+    let job_id = job.id.clone();
+    tokio::spawn(async move {
+        jobs::step(&job_id, "Reading the file");
+        let st2 = st.clone();
+        let a2 = a.clone();
+        let id2 = job_id.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<ImportReport, AppError> {
+            let tree = importer.parse(&file_name, &body).map_err(bad)?;
+            jobs::step(&id2, "Saving pages");
+            let opts = WriteOpts {
+                space_id: q.space,
+                parent_id: parent,
+                publish: q.publish.unwrap_or(true),
+                source_name: info.name,
+            };
+            let report = write_tree(&st2, &a2.user, &opts, tree)?;
+            record_audit(&st2, &a2, &info.id, &opts.space_id, &report);
+            Ok(report)
+        })
+        .await
+        .map_err(|e| bad(format!("Import failed: {e}")))
+        .and_then(|r| r);
+        match result {
+            Ok(report) => jobs::finish(&st, &job_id, report),
+            Err(e) => jobs::fail(&st, &job_id, e.1, None),
+        }
+    });
+    Ok(Json(job))
 }
 
 fn check_target(conn: &Connection, user: &User, space_id: &str, parent: Option<&str>) -> Result<(), AppError> {
@@ -503,7 +632,7 @@ pub fn resolve_links(html: &str, ids: &HashMap<String, String>) -> String {
 }
 
 /// Select options for a column whose type the source declared.
-fn options_for(kind: &str, values: &[&str]) -> Value {
+pub(crate) fn options_for(kind: &str, values: &[&str]) -> Value {
     if kind != "select" && kind != "multi" {
         return json!({});
     }
@@ -559,7 +688,7 @@ fn write_database(conn: &Connection, db_id: &str, t: &Table, user: &str) -> Resu
     Ok(t.rows.len())
 }
 
-fn cell_value(kind: &str, raw: &str) -> Value {
+pub(crate) fn cell_value(kind: &str, raw: &str) -> Value {
     match kind {
         "number" => parse_number(raw).map(|n| json!(n)).unwrap_or(Value::Null),
         "checkbox" => json!(matches!(raw.to_lowercase().as_str(), "yes" | "true" | "checked" | "x")),

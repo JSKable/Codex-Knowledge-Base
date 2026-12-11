@@ -9,6 +9,7 @@
 //! steps: list what the token can see, then fetch the chosen items into an `ImportTree`.
 
 pub mod archive;
+pub mod jobs;
 pub mod markdown;
 pub mod notion;
 pub mod notion_api;
@@ -19,7 +20,7 @@ use axum::{
     extract::{Path, Query, State},
     Json,
 };
-use codex_core::{ImportReport, ImportSource, RemoteImportReq, RemoteItem, RemoteListReq, User};
+use codex_core::{ImportJob, ImportReport, ImportSource, RemoteImportReq, RemoteItem, RemoteListReq, User};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -141,8 +142,10 @@ pub async fn remote_list(State(st): State<S>, _a: Auth, Path(source): Path<Strin
     }
 }
 
-/// Fetch the chosen items through the platform's API and write them into a space.
-pub async fn remote_run(State(st): State<S>, a: Auth, Path(source): Path<String>, Json(r): Json<RemoteImportReq>) -> R<ImportReport> {
+/// Start fetching the chosen items through the platform's API. This returns at once with
+/// a job to poll (`GET /api/import/jobs/{id}`): a big import can take many minutes, and
+/// browsers and proxies drop a request that stays open that long.
+pub async fn remote_run(State(st): State<S>, a: Auth, Path(source): Path<String>, Json(r): Json<RemoteImportReq>) -> R<ImportJob> {
     let parent = r.parent_id.clone().filter(|p| !p.is_empty());
     {
         let conn = st.db();
@@ -152,12 +155,41 @@ pub async fn remote_run(State(st): State<S>, a: Auth, Path(source): Path<String>
         return Err(bad("Choose at least one page to import"));
     }
     let token = r.token.trim().to_string();
-    let (tree, name) = match source.as_str() {
-        "notion-api" => (notion_api::fetch(&st.http, &token, &r.items).await.map_err(bad)?, notion_api::info().name),
+    if token.is_empty() {
+        return Err(bad("Paste your API token first"));
+    }
+    let name = match source.as_str() {
+        "notion-api" => notion_api::info().name,
         _ => return Err(bad("Unknown import source")),
     };
+    let job = jobs::start(&a.user.id);
+    let job_id = job.id.clone();
+    tokio::spawn(async move {
+        let result = run_remote(st, a, source, name, token, r, parent, &job_id).await;
+        match result {
+            Ok(report) => jobs::finish(&job_id, report),
+            Err(e) => jobs::fail(&job_id, e.1),
+        }
+    });
+    Ok(Json(job))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote(
+    st: S,
+    a: Auth,
+    source: String,
+    name: String,
+    token: String,
+    r: RemoteImportReq,
+    parent: Option<String>,
+    job_id: &str,
+) -> Result<ImportReport, AppError> {
+    let progress = jobs::progress_fn(job_id);
+    let tree = notion_api::fetch(&st.http, &token, &r.items, Some(progress)).await.map_err(bad)?;
+    jobs::step(job_id, "Saving pages");
     let st2 = st.clone();
-    let report = tokio::task::spawn_blocking(move || -> Result<ImportReport, AppError> {
+    tokio::task::spawn_blocking(move || -> Result<ImportReport, AppError> {
         let opts = WriteOpts { space_id: r.space_id, parent_id: parent, publish: r.publish, source_name: name };
         let report = write_tree(&st2, &a.user, &opts, tree)?;
         let conn = st2.db();
@@ -172,8 +204,12 @@ pub async fn remote_run(State(st): State<S>, a: Auth, Path(source): Path<String>
         Ok(report)
     })
     .await
-    .map_err(|e| bad(format!("Import failed: {e}")))??;
-    Ok(Json(report))
+    .map_err(|e| bad(format!("Import failed: {e}")))?
+}
+
+/// Poll an import started by `remote_run`. Only the user who started it can see it.
+pub async fn job_status(_st: State<S>, a: Auth, Path(id): Path<String>) -> R<ImportJob> {
+    jobs::get(&id, &a.user.id).map(Json).ok_or_else(not_found)
 }
 
 #[derive(Deserialize)]

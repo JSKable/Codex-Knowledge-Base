@@ -649,6 +649,22 @@ pub struct ImportSource {
     pub mode: String,
 }
 
+/// A running or finished import. API imports run in the background because they can
+/// take minutes (Notion allows about three requests a second); the client polls this.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct ImportJob {
+    pub id: String,
+    /// running | done | failed
+    pub status: String,
+    /// What the import is doing now, e.g. "Reading “Roadmap”" or "Saving pages".
+    pub step: String,
+    /// Pages and databases read from the source so far.
+    pub fetched: usize,
+    pub report: Option<ImportReport>,
+    pub error: Option<String>,
+    pub started_at: i64,
+}
+
 /// A page or database visible through a connected platform's API.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct RemoteItem {

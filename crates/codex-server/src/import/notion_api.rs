@@ -5,7 +5,7 @@
 //! subpages). Files hosted by Notion come back as signed URLs that expire after an hour,
 //! so they are downloaded during the import, like the files in an export.
 
-use super::{Content, ImportBlock, ImportFile, ImportTree, Node, Table, LINK_PREFIX};
+use super::{jobs::Progress, Content, ImportBlock, ImportFile, ImportTree, Node, Table, LINK_PREFIX};
 use codex_core::text::escape_html;
 use codex_core::{ImportSource, RemoteItem};
 use futures::future::BoxFuture;
@@ -236,11 +236,17 @@ pub async fn list_with(http: &reqwest::Client, base: &str, token: &str) -> Resul
 
 // ------------------------------------------------------------------ fetching
 
-pub async fn fetch(http: &reqwest::Client, token: &str, items: &[RemoteItem]) -> Result<ImportTree, String> {
-    fetch_with(http, &api_base(), token, items).await
+pub async fn fetch(http: &reqwest::Client, token: &str, items: &[RemoteItem], progress: Option<Progress>) -> Result<ImportTree, String> {
+    fetch_with(http, &api_base(), token, items, progress).await
 }
 
-pub async fn fetch_with(http: &reqwest::Client, base: &str, token: &str, items: &[RemoteItem]) -> Result<ImportTree, String> {
+pub async fn fetch_with(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    items: &[RemoteItem],
+    progress: Option<Progress>,
+) -> Result<ImportTree, String> {
     let mut b = Builder {
         c: Client { http, base: base.into(), token: token.into(), last: None },
         allow_http: base != API_BASE,
@@ -252,6 +258,8 @@ pub async fn fetch_with(http: &reqwest::Client, base: &str, token: &str, items: 
         missing: 0,
         unsupported: 0,
         page_cap_hit: false,
+        progress,
+        read: 0,
         row_body_cap_hit: false,
     };
     for it in items {
@@ -277,11 +285,21 @@ struct Builder<'a> {
     unsupported: usize,
     page_cap_hit: bool,
     row_body_cap_hit: bool,
+    progress: Option<Progress>,
+    /// Pages, rows and databases read so far, for progress.
+    read: usize,
 }
 
 type Blocks = (Vec<ImportBlock>, Vec<Node>);
 
 impl<'a> Builder<'a> {
+    fn tick(&mut self, title: &str) {
+        self.read += 1;
+        if let Some(p) = &self.progress {
+            p(self.read, title);
+        }
+    }
+
     fn finish(mut self) -> Result<ImportTree, String> {
         if self.tree.roots.is_empty() {
             return Err("Notion didn't return any of the chosen pages. Make sure they're shared with your connection.".into());
@@ -360,6 +378,7 @@ impl<'a> Builder<'a> {
                 return Ok(None);
             }
             self.pages += 1;
+            self.tick(&page_title(&page));
             let (blocks, children) = self.children(id.clone()).await?;
             Ok(Some(Node { key: id, title: page_title(&page), icon: emoji(&page), content: Content::Page(blocks), children }))
         })
@@ -409,6 +428,7 @@ impl<'a> Builder<'a> {
                 Err(e) => return Err(fatal(e)),
             };
             let title = Some(plain(&ds["title"])).filter(|t| !t.is_empty()).unwrap_or(fallback_title);
+            self.tick(&title);
             // columns: the title property first, then the rest in Notion's order
             let mut cols: Vec<(String, String)> = vec![];
             if let Some(props) = ds["properties"].as_object() {
@@ -450,6 +470,7 @@ impl<'a> Builder<'a> {
                 }
                 self.row_bodies += 1;
                 self.visited.insert(rid.clone());
+                self.tick(&row_title);
                 let (blocks, kids) = self.children(rid.clone()).await?;
                 if blocks.is_empty() && kids.is_empty() {
                     self.tree.aliases.insert(rid, id.clone());
@@ -778,6 +799,7 @@ fn rich(arr: &Value) -> String {
 mod tests {
     use super::*;
     use axum::{extract::Request, http::StatusCode, response::IntoResponse, Router};
+    use std::sync::Arc;
 
     const HOME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const CHILD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -901,7 +923,11 @@ mod tests {
 
         let home = items[0].clone();
         let missing = RemoteItem { id: SECRET.into(), title: "Secret".into(), kind: "page".into(), ..Default::default() };
-        let tree = fetch_with(&http, &api, "good-token", &[home, missing]).await.unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        let progress: Progress = Arc::new(move |_, t| seen2.lock().unwrap().push(t.to_string()));
+        let tree = fetch_with(&http, &api, "good-token", &[home, missing], Some(progress)).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["Home", "Child", "Tasks", "Row one", "Row two"]);
         assert_eq!(tree.roots.len(), 1);
         let root = &tree.roots[0];
         assert_eq!((root.title.as_str(), root.icon.as_str()), ("Home", "🏠"));

@@ -189,6 +189,7 @@ pub fn router(state: S) -> Router {
         .route("/api/media/{id}", get(api_media::fetch))
         // import from other platforms
         .route("/api/import/sources", get(import::sources))
+        .route("/api/import/jobs/{id}", get(import::job_status))
         .route("/api/import/{source}", post(import::run))
         .route("/api/import/{source}/items", post(import::remote_list))
         .route("/api/import/{source}/fetch", post(import::remote_run))

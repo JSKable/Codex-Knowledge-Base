@@ -59,6 +59,7 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
     let chosen = RwSignal::new(HashSet::<String>::new());
     let busy = RwSignal::new(false);
     let report = RwSignal::new(None::<ImportReport>);
+    let job = RwSignal::new(None::<ImportJob>);
     leptos::task::spawn_local(async move {
         match api::get::<Vec<ImportSource>>("/api/import/sources").await {
             Ok(list) => {
@@ -130,7 +131,41 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
             };
             busy.set(true);
             leptos::task::spawn_local(async move {
-                finish(api::post::<_, ImportReport>(&format!("/api/import/{}/fetch", api::enc(&src)), &req).await);
+                // The import runs on the server in the background; poll until it's done.
+                let started = match api::post::<_, ImportJob>(&format!("/api/import/{}/fetch", api::enc(&src)), &req).await {
+                    Ok(j) => j,
+                    Err(e) => return finish(Err(e)),
+                };
+                let id = started.id.clone();
+                job.set(Some(started));
+                let mut misses = 0;
+                loop {
+                    gloo_timers::future::TimeoutFuture::new(1500).await;
+                    match api::get::<ImportJob>(&format!("/api/import/jobs/{}", api::enc(&id))).await {
+                        Ok(j) => {
+                            misses = 0;
+                            match j.status.as_str() {
+                                "done" => {
+                                    job.set(None);
+                                    return finish(j.report.ok_or_else(|| "The import finished without a report".to_string()));
+                                }
+                                "failed" => {
+                                    job.set(None);
+                                    return finish(Err(j.error.unwrap_or_else(|| "The import failed".into())));
+                                }
+                                _ => job.set(Some(j)),
+                            }
+                        }
+                        // brief network blips (e.g. a phone switching networks) shouldn't lose the import
+                        Err(e) => {
+                            misses += 1;
+                            if misses >= 20 {
+                                job.set(None);
+                                return finish(Err(format!("Lost contact with the server while importing: {e}")));
+                            }
+                        }
+                    }
+                }
             });
             return;
         }
@@ -272,6 +307,15 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
                             <input type="checkbox" prop:checked=move || publish.get() on:change=move |_| publish.update(|v| *v = !*v)/>
                             "Publish imported pages so everyone with access can read them"
                         </label>
+                        {move || job.get().map(|j| view! {
+                            <div class="import-progress">
+                                <span class="spinner"></span>
+                                <div class="grow">
+                                    <div>{j.step.clone()}</div>
+                                    <div class="muted xs">{format!("{} page(s) read so far. Large workspaces can take several minutes because Notion limits how fast pages can be read.", j.fetched)}</div>
+                                </div>
+                            </div>
+                        })}
                         <div class="row gap end">
                             <button class="btn ghost" disabled=move || busy.get() on:click=move |_| on_close.run(())>"Cancel"</button>
                             <button class="btn primary" disabled=move || !can_start() on:click=start>

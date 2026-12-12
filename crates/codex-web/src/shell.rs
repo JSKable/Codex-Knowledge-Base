@@ -5,9 +5,19 @@ use leptos::prelude::*;
 #[component]
 pub fn Shell() -> impl IntoView {
     let c = ctx();
+    crate::swipe::install();
+    // On phones the sidebar is an overlay: close it once something in it was chosen.
+    Effect::new(move |prev: Option<Route>| {
+        let r = c.route.get();
+        if prev.is_some_and(|p| p != r) && crate::swipe::is_mobile() {
+            c.sidebar_open.set(false);
+        }
+        r
+    });
     view! {
         <div class="app" class:sidebar-collapsed=move || !c.sidebar_open.get()>
             <Sidebar/>
+            <div class="sidebar-scrim" on:click=move |_| c.sidebar_open.set(false)></div>
             <div class="main">
                 <Topbar/>
                 <main class="content">
@@ -52,8 +62,16 @@ pub fn Sidebar() -> impl IntoView {
     let c = ctx();
     let is = move |f: fn(&Route) -> bool| Signal::derive(move || f(&c.route.get()));
     let is_admin = move || c.user.get().map(|u| u.is_admin()).unwrap_or(false);
+    // On phones, choosing anything in the drawer closes it, even the page already open.
+    let close_on_pick = move |ev: leptos::ev::MouseEvent| {
+        use wasm_bindgen::JsCast;
+        let link = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|e| e.closest("a[href]").ok().flatten());
+        if link.is_some() && crate::swipe::is_mobile() {
+            c.sidebar_open.set(false);
+        }
+    };
     view! {
-        <aside class="sidebar">
+        <aside class="sidebar" on:click=close_on_pick>
             <div class="sidebar-head">
                 <a href="#/" class="brand">
                     <div class="logo-mark">"C"</div>

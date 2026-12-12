@@ -321,7 +321,7 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                             })
                         }}
                         <button class="icon-btn" class:active=move || full().starred title="Star" on:click=star><Icon name="star"/></button>
-                        <button class="btn sm" on:click=move |_| share_open.set(true)><Icon name="share"/>"Share"</button>
+                        <button class="btn sm share-btn" title="Share" on:click=move |_| share_open.set(true)><Icon name="share"/><span class="btn-label">"Share"</span></button>
                         <button class="icon-btn" class:active=move || panel.get() == Panel::Comments title="Comments" on:click=move |_| toggle(Panel::Comments)><Icon name="message"/></button>
                         {is_doc.then(|| view! { <button class="icon-btn" class:active=move || panel.get() == Panel::History title="Version history" on:click=move |_| toggle(Panel::History)><Icon name="history"/></button> })}
                         <button class="icon-btn" class:active=move || panel.get() == Panel::Analytics title="Analytics" on:click=move |_| toggle(Panel::Analytics)><Icon name="chart"/></button>

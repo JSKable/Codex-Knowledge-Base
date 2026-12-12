@@ -31,22 +31,22 @@ pub fn load_settings(conn: &Connection) -> OrgSettings {
     }
 }
 
-pub async fn users(State(st): State<S>, a: Auth) -> R<Vec<Value>> {
+pub async fn users(State(st): State<S>, a: Auth) -> R<Vec<AdminUserRow>> {
     require_admin(&a)?;
-    let conn = st.db();
+    Ok(Json(list_users(&st.db())?))
+}
+
+/// Everyone in the org with when they were last active; `last_seen` is `None`
+/// for people who have never viewed a page.
+fn list_users(conn: &Connection) -> rusqlite::Result<Vec<AdminUserRow>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {USER_COLS}, (SELECT MAX(at) FROM views WHERE user_id=users.id), external_id IS NOT NULL FROM users ORDER BY created_at"
     ))?;
     let rows = stmt
-        .query_map([], |r| {
-            let u = user_row(r)?;
-            let last: Option<i64> = r.get(9)?;
-            let scim: bool = r.get(10)?;
-            Ok(json!({"user": u, "last_seen": last, "provisioned": scim}))
-        })?
+        .query_map([], |r| Ok(AdminUserRow { user: user_row(r)?, last_seen: r.get(9)?, provisioned: r.get(10)? }))?
         .flatten()
         .collect();
-    Ok(Json(rows))
+    Ok(rows)
 }
 
 #[derive(Deserialize)]
@@ -310,4 +310,33 @@ pub async fn delete_token(State(st): State<S>, a: Auth, Path(prefix): Path<Strin
     let n = conn.execute("DELETE FROM sessions WHERE user_id=?1 AND kind='api' AND token LIKE ?2", params![a.user.id, format!("{p}%")])?;
     audit(&conn, &a.user.id, "token.revoke", &p, &n.to_string(), &a.ip);
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_without_views_have_no_last_seen() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO users(id,email,name,handle,color,created_at,external_id) VALUES
+             ('new','new@x.io','New','new','#fff',1,NULL),('old','old@x.io','Old','old','#fff',2,'scim-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO views(page_id,user_id,at) VALUES('p','old',100),('p','old',250)", []).unwrap();
+
+        let rows = list_users(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].user.id.as_str(), rows[0].last_seen, rows[0].provisioned), ("new", None, false));
+        assert_eq!((rows[1].user.id.as_str(), rows[1].last_seen, rows[1].provisioned), ("old", Some(250), true));
+
+        // What the web client receives must parse back: this was the
+        // "invalid type: null, expected i64" error on the Admin page.
+        let wire = serde_json::to_string(&rows).unwrap();
+        assert!(wire.contains(r#""last_seen":null"#));
+        let parsed: Vec<AdminUserRow> = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed, rows);
+    }
 }

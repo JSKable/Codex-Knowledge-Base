@@ -170,7 +170,13 @@ pub fn current_hash() -> String {
 pub fn navigate(path: &str) {
     if let Some(w) = web_sys::window() {
         let h = if path.starts_with('#') { path.to_string() } else { format!("#{path}") };
-        let _ = w.location().set_hash(&h);
+        if crate::swipe::on_drawer_entry() {
+            // Leaving from the open drawer: take the drawer's history entry's
+            // place, so Back returns to the previous page in one press.
+            let _ = w.location().replace(&h);
+        } else {
+            let _ = w.location().set_hash(&h);
+        }
     }
 }
 

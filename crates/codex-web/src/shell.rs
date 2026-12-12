@@ -14,6 +14,8 @@ pub fn Shell() -> impl IntoView {
         }
         r
     });
+    // Android's Back button closes the drawer rather than leaving the page.
+    Effect::new(move |_| crate::swipe::sync_history(c.sidebar_open.get()));
     view! {
         <div class="app" class:sidebar-collapsed=move || !c.sidebar_open.get()>
             <Sidebar/>
@@ -66,9 +68,17 @@ pub fn Sidebar() -> impl IntoView {
     let close_on_pick = move |ev: leptos::ev::MouseEvent| {
         use wasm_bindgen::JsCast;
         let link = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|e| e.closest("a[href]").ok().flatten());
-        if link.is_some() && crate::swipe::is_mobile() {
-            c.sidebar_open.set(false);
+        let Some(link) = link else { return };
+        if !crate::swipe::is_mobile() {
+            return;
         }
+        // Navigate through `navigate`, which replaces the drawer's history entry
+        // instead of stacking the new page on top of it.
+        if let Some(href) = link.get_attribute("href").filter(|h| h.starts_with('#')) {
+            ev.prevent_default();
+            navigate(&href);
+        }
+        c.sidebar_open.set(false);
     };
     view! {
         <aside class="sidebar" on:click=close_on_pick>

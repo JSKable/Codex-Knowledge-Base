@@ -149,6 +149,7 @@ cargo test -p codex-core -p codex-server
 `tests/e2e/` holds the Playwright scripts used to drive the app end to end:
 - `e2e.js`: registration, pages, comments, history, AI, admin.
 - `e2e2.js`: two users co-editing live docs and whiteboards, databases, sharing and public links.
+- `mobile.js`: phone layout: the sidebar drawer (swipes, scrim, Android Back button) and the Admin people list.
 - `load.js`: whiteboard load test.
 
 Whiteboard scale was measured with `load.js` against a release build. 200 concurrent collaborators each moved a cursor at 10 Hz and edited a sticky every 2 s:

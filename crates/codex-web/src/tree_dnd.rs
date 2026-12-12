@@ -169,7 +169,7 @@ fn install() {
     );
 }
 
-fn is_active() -> bool {
+pub fn is_active() -> bool {
     DRAG.with(|d| d.borrow().as_ref().is_some_and(|d| d.active))
 }
 

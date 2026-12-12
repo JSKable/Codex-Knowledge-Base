@@ -305,7 +305,7 @@ select.input { cursor: pointer; }
 @keyframes pulse { 50% { transform: scale(0.92); opacity: 0.7; } }
 
 /* ---------------------------------------------------------------- app shell */
-.app { display: grid; grid-template-columns: 264px 1fr; height: 100vh; transition: grid-template-columns 0.2s; }
+.app { display: grid; grid-template-columns: 264px 1fr; height: 100vh; height: 100dvh; transition: grid-template-columns 0.2s; }
 .app.sidebar-collapsed { grid-template-columns: 0 1fr; }
 .app.sidebar-collapsed .sidebar { visibility: hidden; }
 .sidebar { background: var(--bg-2); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
@@ -361,7 +361,10 @@ body[data-tree-dragging], body[data-tree-dragging] * { cursor: grabbing !importa
 .tree-link .page-icon { font-size: 14px; padding: 0; margin: 0; width: 18px; text-align: center; border-radius: 0; flex-shrink: 0; }
 /* Pin to the content column: on narrow screens the sidebar is position: fixed (out of
    the grid), so auto-placement would otherwise drop .main into the 0px first column. */
-.main { grid-column: 2; grid-row: 1; display: flex; flex-direction: column; min-width: 0; height: 100vh; }
+.main { grid-column: 2; grid-row: 1; display: flex; flex-direction: column; min-width: 0; height: 100vh; height: 100dvh; }
+.sidebar-scrim { display: none; }
+/* Inputs size to the row, not to their placeholder, so rows never push past narrow screens. */
+.row > .input.grow { min-width: 0; }
 .topbar { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 16px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--bg) 85%, transparent); backdrop-filter: blur(10px); flex-shrink: 0; position: relative; z-index: 40; }
 .topbar-left, .topbar-right { display: flex; align-items: center; gap: 6px; }
 .topbar-left { flex: 1; min-width: 0; }
@@ -966,8 +969,21 @@ textarea.wb-text.kind-text { background: var(--surface); }
 }
 @media (max-width: 860px) {
   .app { grid-template-columns: 0 1fr; }
-  .app .sidebar { position: fixed; z-index: 90; width: 280px; height: 100vh; box-shadow: var(--shadow); transform: translateX(0); transition: transform 0.2s; visibility: visible; }
-  .app.sidebar-collapsed .sidebar { transform: translateX(-100%); }
+  .app .sidebar { position: fixed; top: 0; left: 0; z-index: 90; width: min(300px, 85vw); height: 100vh; height: 100dvh; box-shadow: var(--shadow); transform: translateX(0); transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s; visibility: visible; overscroll-behavior: contain; }
+  .app.sidebar-collapsed .sidebar { transform: translateX(-100%); box-shadow: none; transition: transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s 0.25s; }
+  .sidebar-scrim { display: block; position: fixed; inset: 0; z-index: 85; background: rgba(0, 0, 0, 0.5); opacity: 1; transition: opacity 0.25s; -webkit-tap-highlight-color: transparent; }
+  .app.sidebar-collapsed .sidebar-scrim { opacity: 0; pointer-events: none; }
+  .main { grid-column: 1 / -1; }
+  .spaces { overscroll-behavior: contain; }
+  .topbar { padding-left: 8px; padding-right: 8px; }
+  .page-topbar { gap: 2px; padding: 6px 8px; }
+  .page-topbar .icon-btn { width: 34px; height: 34px; }
+  .page-topbar .share-btn { padding: 0; width: 34px; height: 34px; background: transparent; border-color: transparent; }
+  .page-topbar .share-btn .btn-label { display: none; }
+  .data-table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .data-table:not(.blk-table) th, .data-table:not(.blk-table) td { white-space: nowrap; }
+  .row.gap:has(> .input.grow) { flex-wrap: wrap; }
+  .row.gap > .input.grow { flex-basis: 160px; }
   .mobile-only, .icon-btn.mobile-only { display: inline-flex; }
   .sidebar-reopen { display: none; }
   .page-wrap { padding: 22px 16px 80px; }

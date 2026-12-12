@@ -94,7 +94,8 @@ impl AppCtx {
             tree_rev: RwSignal::new(0),
             users: RwSignal::new(vec![]),
             glossary: RwSignal::new(vec![]),
-            sidebar_open: RwSignal::new(true),
+            // Phones start with the drawer closed so the page is visible.
+            sidebar_open: RwSignal::new(!crate::swipe::is_mobile()),
             new_page: RwSignal::new(None),
             unread: RwSignal::new(0),
         };
@@ -149,6 +150,11 @@ impl AppCtx {
 
 pub fn ctx() -> AppCtx {
     use_context::<AppCtx>().or_else(|| CTX.with(|c| *c.borrow())).expect("app context")
+}
+
+/// The app context outside the component tree (e.g. in global event listeners).
+pub fn try_ctx() -> Option<AppCtx> {
+    CTX.with(|c| *c.borrow())
 }
 
 pub fn on_unauthorized() {

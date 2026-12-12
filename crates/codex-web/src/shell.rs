@@ -1,6 +1,7 @@
 use crate::{api, icons::Icon, state::*};
 use codex_core::*;
 use leptos::prelude::*;
+use std::collections::HashMap;
 
 #[component]
 pub fn Shell() -> impl IntoView {
@@ -181,8 +182,8 @@ fn SpaceTree(space: Space) -> impl IntoView {
             <Show when=move || open.get()>
                 <div class="tree">
                     {move || {
-                        let all = pages.get();
-                        tree_nodes(all, None, 0, can_create)
+                        let index = std::sync::Arc::new(TreeIndex::new(pages.get()));
+                        tree_nodes(index, None, 0, can_create)
                     }}
                 </div>
             </Show>
@@ -190,22 +191,61 @@ fn SpaceTree(space: Space) -> impl IntoView {
     }
 }
 
-fn tree_nodes(all: Vec<PageMeta>, parent: Option<String>, depth: usize, can_create: bool) -> AnyView {
-    let kids: Vec<PageMeta> = all.iter().filter(|p| p.parent_id == parent).cloned().collect();
-    if kids.is_empty() {
+/// A space's pages grouped by parent, in sidebar order. Built once per fetch and
+/// shared by every row: workspaces can hold tens of thousands of pages, so rows
+/// must never copy or scan the whole list.
+#[derive(Default)]
+struct TreeIndex {
+    kids: HashMap<Option<String>, Vec<PageMeta>>,
+}
+
+impl TreeIndex {
+    fn new(pages: Vec<PageMeta>) -> Self {
+        let mut kids: HashMap<Option<String>, Vec<PageMeta>> = HashMap::new();
+        for p in pages {
+            kids.entry(p.parent_id.clone()).or_default().push(p);
+        }
+        TreeIndex { kids }
+    }
+    fn children(&self, parent: &Option<String>) -> &[PageMeta] {
+        self.kids.get(parent).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+}
+
+/// Rows shown per level before a "Show more" button (a Notion database can bring
+/// thousands of child pages).
+const TREE_CHUNK: usize = 200;
+
+fn tree_nodes(index: std::sync::Arc<TreeIndex>, parent: Option<String>, depth: usize, can_create: bool) -> AnyView {
+    let total = index.children(&parent).len();
+    if total == 0 {
         return ().into_any();
     }
-    kids.into_iter()
-        .map(|p| view! { <TreeNode page=p all=all.clone() depth=depth can_create=can_create/> })
-        .collect_view()
-        .into_any()
+    let shown = RwSignal::new(TREE_CHUNK.min(total));
+    view! {
+        {move || {
+            let kids = index.children(&parent);
+            let n = shown.get().min(kids.len());
+            kids[..n]
+                .iter()
+                .map(|p| view! { <TreeNode page=p.clone() index=index.clone() depth=depth can_create=can_create/> })
+                .collect_view()
+        }}
+        <Show when=move || { shown.get() < total }>
+            <button class="tree-more" style=format!("padding-left:{}px", 30 + depth * 14)
+                on:click=move |_| shown.update(|s| *s = (*s + TREE_CHUNK).min(total))>
+                {move || format!("Show {} more", total - shown.get())}
+            </button>
+        </Show>
+    }
+    .into_any()
 }
 
 #[component]
-fn TreeNode(page: PageMeta, all: Vec<PageMeta>, depth: usize, can_create: bool) -> impl IntoView {
+fn TreeNode(page: PageMeta, index: std::sync::Arc<TreeIndex>, depth: usize, can_create: bool) -> impl IntoView {
     let c = ctx();
     let id = page.id.clone();
-    let has_kids = all.iter().any(|p| p.parent_id.as_deref() == Some(&id));
+    let has_kids = !index.children(&Some(id.clone())).is_empty();
     let key = format!("codex.open.{id}");
     let open = RwSignal::new(api::store_get(&key).map(|v| v == "1").unwrap_or(depth == 0));
     let id2 = id.clone();
@@ -216,7 +256,7 @@ fn TreeNode(page: PageMeta, all: Vec<PageMeta>, depth: usize, can_create: bool) 
     let drag_label = format!("{} {}", page_icon(&page), page.title);
     let space_id = page.space_id.clone();
     let id_new = id.clone();
-    let all2 = all.clone();
+    let index2 = index.clone();
     let id_kids = id.clone();
     view! {
         <div class="tree-node">
@@ -246,7 +286,7 @@ fn TreeNode(page: PageMeta, all: Vec<PageMeta>, depth: usize, can_create: bool) 
                 })}
             </div>
             <Show when=move || open.get() && has_kids>
-                {tree_nodes(all2.clone(), Some(id_kids.clone()), depth + 1, can_create)}
+                {tree_nodes(index2.clone(), Some(id_kids.clone()), depth + 1, can_create)}
             </Show>
         </div>
     }

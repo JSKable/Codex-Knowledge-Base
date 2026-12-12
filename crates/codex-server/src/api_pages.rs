@@ -228,6 +228,129 @@ pub async fn update_meta(State(st): State<S>, a: Auth, Path(id): Path<String>, J
     Ok(Json(load_page(&conn, &id)?))
 }
 
+/// Where a dragged page lands, relative to `target`.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum MovePosition {
+    /// Sibling directly above `target`.
+    Before,
+    /// Sibling directly below `target`.
+    After,
+    /// Last child of `target` (or of the space root when there is no target).
+    Inside,
+    /// First child of `target` (or of the space root when there is no target).
+    InsideStart,
+}
+
+#[derive(Deserialize)]
+pub struct MoveReq {
+    /// Page the drop is relative to. `None` means the root of `space_id`.
+    target: Option<String>,
+    space_id: Option<String>,
+    position: MovePosition,
+}
+
+/// Sibling order position for a page inserted at `idx` among siblings whose
+/// positions are `sib` (sorted ascending). `None` when there is no room left
+/// between the neighbours and the siblings need renumbering.
+pub fn slot_pos(sib: &[f64], idx: usize) -> Option<f64> {
+    let prev = idx.checked_sub(1).and_then(|i| sib.get(i)).copied();
+    let next = sib.get(idx).copied();
+    match (prev, next) {
+        (None, None) => Some(1024.0),
+        (Some(p), None) => Some(p + 1024.0),
+        (None, Some(n)) => Some(n - 1024.0),
+        (Some(p), Some(n)) => {
+            let mid = (p + n) / 2.0;
+            (mid > p && mid < n && n - p > 1e-6).then_some(mid)
+        }
+    }
+}
+
+/// Moves `id` under `parent` (in `space`), slotting it into the sibling order.
+/// Permission checks are the caller's job.
+pub fn move_page_tx(
+    conn: &Connection,
+    id: &str,
+    space: &str,
+    parent: Option<&str>,
+    target: Option<&str>,
+    position: MovePosition,
+) -> Result<(), AppError> {
+    let cur_space: String = conn.query_row("SELECT space_id FROM pages WHERE id=?1", [id], |r| r.get(0))?;
+    if cur_space != space {
+        move_subtree(conn, id, space)?;
+    }
+    let sib: Vec<(String, f64)> = conn
+        .prepare("SELECT id, pos FROM pages WHERE space_id=?1 AND parent_id IS ?2 AND id<>?3 ORDER BY pos, created_at")?
+        .query_map(params![space, parent, id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|x| x.ok())
+        .collect();
+    let at = |t: &str| sib.iter().position(|(s, _)| s == t);
+    let idx = match (position, target) {
+        (MovePosition::Before, Some(t)) => at(t).ok_or_else(|| bad("Drop target not found"))?,
+        (MovePosition::After, Some(t)) => at(t).ok_or_else(|| bad("Drop target not found"))? + 1,
+        (MovePosition::InsideStart, _) => 0,
+        _ => sib.len(),
+    };
+    let positions: Vec<f64> = sib.iter().map(|(_, p)| *p).collect();
+    let pos = match slot_pos(&positions, idx) {
+        Some(p) => p,
+        None => {
+            // no gap left (or siblings share a position): renumber the whole level
+            for (i, (sid, _)) in sib.iter().enumerate() {
+                let slot = if i < idx { i } else { i + 1 };
+                conn.execute("UPDATE pages SET pos=?2 WHERE id=?1", params![sid, (slot as f64 + 1.0) * 1024.0])?;
+            }
+            (idx as f64 + 1.0) * 1024.0
+        }
+    };
+    conn.execute("UPDATE pages SET parent_id=?2, pos=?3 WHERE id=?1", params![id, parent, pos])?;
+    Ok(())
+}
+
+/// Drag-and-drop move from the sidebar: re-parent and reorder in one call.
+pub async fn move_page(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(m): Json<MoveReq>) -> R<PageMeta> {
+    let conn = st.db();
+    require_edit(&conn, &a.user, &id)?;
+    let (space, parent): (String, Option<String>) = match (&m.target, m.position) {
+        (Some(t), MovePosition::Before | MovePosition::After) => {
+            if *t == id {
+                return Err(bad("A page cannot be moved next to itself"));
+            }
+            conn.query_row("SELECT space_id, parent_id FROM pages WHERE id=?1", [t], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or_else(|| bad("Drop target not found"))?
+        }
+        (Some(t), _) => {
+            let sp: String = conn
+                .query_row("SELECT space_id FROM pages WHERE id=?1", [t], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| bad("Drop target not found"))?;
+            (sp, Some(t.clone()))
+        }
+        (None, _) => (m.space_id.clone().ok_or_else(|| bad("space_id or target is required"))?, None),
+    };
+    if let Some(p) = &parent {
+        if ancestors(&conn, p).contains(&id) {
+            return Err(bad("A page cannot be moved under itself"));
+        }
+        require_edit(&conn, &a.user, p)?;
+    }
+    let cur_space: String = conn.query_row("SELECT space_id FROM pages WHERE id=?1", [&id], |r| r.get(0))?;
+    if parent.is_none() || cur_space != space {
+        let role = space_role(&conn, &a.user, &space).ok_or_else(|| forbidden("No access to target space"))?;
+        if role_rank(&role) < 3 {
+            return Err(forbidden("Edit permission required in target space"));
+        }
+    }
+    let tx = conn.unchecked_transaction()?;
+    move_page_tx(&tx, &id, &space, parent.as_deref(), m.target.as_deref(), m.position)?;
+    tx.commit()?;
+    search::reindex(&conn, &id);
+    Ok(Json(load_page(&conn, &id)?))
+}
+
 fn move_subtree(conn: &Connection, root: &str, space: &str) -> rusqlite::Result<()> {
     let mut stack = vec![root.to_string()];
     while let Some(id) = stack.pop() {
@@ -870,4 +993,82 @@ pub async fn v1_page(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<
     let blocks = load_blocks(&conn, &id);
     let text = blocks.iter().map(|b| codex_core::text::strip_html(&b.text)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
     Ok(Json(json!({ "page": meta, "blocks": blocks, "text": text })))
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+
+    fn setup() -> Connection {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute("INSERT INTO spaces(id,key,name,created_at) VALUES('s1','S1','One',0),('s2','S2','Two',0)", []).unwrap();
+        for (id, parent, pos) in [("a", None, 1024.0), ("b", None, 2048.0), ("c", None, 3072.0), ("a1", Some("a"), 1024.0)] {
+            conn.execute(
+                "INSERT INTO pages(id,space_id,parent_id,title,pos,created_by,created_at,updated_by,updated_at) VALUES(?1,'s1',?2,?1,?3,'u',0,'u',0)",
+                params![id, parent, pos],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn order(conn: &Connection, space: &str, parent: Option<&str>) -> Vec<String> {
+        conn.prepare("SELECT id FROM pages WHERE space_id=?1 AND parent_id IS ?2 ORDER BY pos")
+            .unwrap()
+            .query_map(params![space, parent], |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn slots() {
+        assert_eq!(slot_pos(&[], 0), Some(1024.0));
+        assert_eq!(slot_pos(&[1024.0], 1), Some(2048.0));
+        assert_eq!(slot_pos(&[1024.0], 0), Some(0.0));
+        assert_eq!(slot_pos(&[1024.0, 2048.0], 1), Some(1536.0));
+        assert_eq!(slot_pos(&[0.0, 0.0], 1), None);
+    }
+
+    #[test]
+    fn reorder_siblings() {
+        let conn = setup();
+        move_page_tx(&conn, "c", "s1", None, Some("a"), MovePosition::Before).unwrap();
+        assert_eq!(order(&conn, "s1", None), ["c", "a", "b"]);
+        move_page_tx(&conn, "c", "s1", None, Some("b"), MovePosition::After).unwrap();
+        assert_eq!(order(&conn, "s1", None), ["a", "b", "c"]);
+        move_page_tx(&conn, "a", "s1", None, Some("b"), MovePosition::After).unwrap();
+        assert_eq!(order(&conn, "s1", None), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn nest_and_unnest() {
+        let conn = setup();
+        move_page_tx(&conn, "b", "s1", Some("a"), Some("a"), MovePosition::Inside).unwrap();
+        assert_eq!(order(&conn, "s1", Some("a")), ["a1", "b"]);
+        move_page_tx(&conn, "c", "s1", Some("a"), Some("a"), MovePosition::InsideStart).unwrap();
+        assert_eq!(order(&conn, "s1", Some("a")), ["c", "a1", "b"]);
+        move_page_tx(&conn, "a1", "s1", None, Some("a"), MovePosition::Before).unwrap();
+        assert_eq!(order(&conn, "s1", None), ["a1", "a"]);
+    }
+
+    #[test]
+    fn renumbers_when_positions_collide() {
+        let conn = setup();
+        conn.execute("UPDATE pages SET pos=0 WHERE parent_id IS NULL", []).unwrap();
+        move_page_tx(&conn, "c", "s1", None, Some("a"), MovePosition::After).unwrap();
+        let o = order(&conn, "s1", None);
+        assert_eq!(o.len(), 3);
+        assert_eq!(o[1], "c");
+        assert_eq!(o.iter().position(|x| x == "a"), Some(0));
+    }
+
+    #[test]
+    fn moves_subtree_across_spaces() {
+        let conn = setup();
+        move_page_tx(&conn, "a", "s2", None, None, MovePosition::Inside).unwrap();
+        assert_eq!(order(&conn, "s2", None), ["a"]);
+        let sp: String = conn.query_row("SELECT space_id FROM pages WHERE id='a1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(sp, "s2");
+    }
 }

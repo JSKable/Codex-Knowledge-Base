@@ -25,6 +25,7 @@ mod share;
 mod shell;
 mod space;
 mod state;
+mod tree_dnd;
 mod video;
 mod whiteboard;
 

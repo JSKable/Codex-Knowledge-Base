@@ -149,6 +149,7 @@ pub fn router(state: S) -> Router {
         .route("/api/pages", post(pg::create))
         .route("/api/pages/{id}", get(pg::get_page).put(pg::update_meta).delete(pg::delete_page))
         .route("/api/pages/{id}/blocks", post(pg::upsert_blocks))
+        .route("/api/pages/{id}/move", post(pg::move_page))
         .route("/api/pages/{id}/archive", post(pg::archive))
         .route("/api/pages/{id}/restore", post(pg::unarchive))
         .route("/api/pages/{id}/convert", post(pg::convert))

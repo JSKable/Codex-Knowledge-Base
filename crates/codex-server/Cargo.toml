@@ -21,7 +21,8 @@ embed-web = ["dep:rust-embed"]
 [dependencies]
 codex-core.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# preserve_order: keep the order of properties as Notion returns them
+serde_json = { workspace = true, features = ["preserve_order"] }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "time", "signal"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip"] }

@@ -57,6 +57,7 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
     let source = RwSignal::new(String::new());
     let parent = RwSignal::new(String::new());
     let publish = RwSignal::new(true);
+    let reread = RwSignal::new(false);
     let file = RwSignal::new(None::<send_wrapper::SendWrapper<web_sys::File>>);
     let token = RwSignal::new(String::new());
     let remote = RwSignal::new(None::<Vec<RemoteItem>>);
@@ -220,6 +221,7 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
                 parent_id: (!p.is_empty()).then_some(p),
                 items: top_selected(&items, &chosen.get_untracked()),
                 publish: publish.get_untracked(),
+                refresh: reread.get_untracked(),
             };
             busy.set(true);
             leptos::task::spawn_local(async move {
@@ -449,6 +451,12 @@ pub fn ImportModal(space_id: String, pages: Signal<Vec<PageMeta>>, on_close: Cal
                             <input type="checkbox" prop:checked=move || publish.get() on:change=move |_| publish.update(|v| *v = !*v)/>
                             "Publish imported pages so everyone with access can read them"
                         </label>
+                        <Show when=is_token>
+                            <label class="row gap sm">
+                                <input type="checkbox" prop:checked=move || reread.get() on:change=move |_| reread.update(|v| *v = !*v)/>
+                                "Read pages that were already imported again, replacing their content (any edits made in Codex since are lost)"
+                            </label>
+                        </Show>
                         <p class="muted xs">{where_it_runs()}</p>
                         <div class="row gap end">
                             <button class="btn ghost" disabled=move || busy.get() on:click=move |_| on_close.run(())>"Cancel"</button>

@@ -154,7 +154,8 @@ pub fn DatabaseView(page: PageFull, room: Room, #[prop(default = None)] open_row
                         view_kind.set(if d.default_view.is_empty() { "table".into() } else { d.default_view.clone() });
                     }
                     if group_by.get_untracked().is_empty() {
-                        if let Some(p) = d.props.iter().find(|p| p.kind == "select") {
+                        let saved = d.props.iter().find(|p| p.id == d.default_group && matches!(p.kind.as_str(), "select" | "person"));
+                        if let Some(p) = saved.or_else(|| d.props.iter().find(|p| p.kind == "select")) {
                             group_by.set(p.id.clone());
                         }
                     }

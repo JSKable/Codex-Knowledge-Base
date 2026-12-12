@@ -156,6 +156,21 @@ impl Sink {
         let _ = conn.execute("UPDATE pages SET pos=?2 WHERE id=?1", params![page_id, pos]);
     }
 
+    /// How a new database opens: `view` is table | board | cards; `group` names the
+    /// property a board groups by.
+    pub fn set_db_view(&self, db_id: &str, view: &str, group: Option<&str>) {
+        let conn = self.st.db();
+        let _ = conn.execute("UPDATE pages SET props=json_set(props,'$.view',?2) WHERE id=?1", params![db_id, view]);
+        if let Some(g) = group {
+            let pid: Option<String> = conn
+                .query_row("SELECT id FROM db_props WHERE db_id=?1 AND name=?2", params![db_id, g], |r| r.get(0))
+                .ok();
+            if let Some(pid) = pid {
+                let _ = conn.execute("UPDATE pages SET props=json_set(props,'$.group',?2) WHERE id=?1", params![db_id, pid]);
+            }
+        }
+    }
+
     /// Next position at the end of a parent's children.
     pub fn end_pos(&self, parent: Option<&str>) -> f64 {
         let conn = self.st.db();

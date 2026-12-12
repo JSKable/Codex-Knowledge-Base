@@ -4,6 +4,9 @@
 //! it and swiping left closes it; the drawer follows the finger and settles
 //! open or closed on release, depending on how far and how fast it moved.
 //!
+//! The Back button (Android's, or a browser's) closes an open drawer instead of
+//! leaving the page: see [`sync_history`].
+//!
 //! An opening swipe can start anywhere except on things that use horizontal
 //! drags themselves: text fields and editors, the whiteboard canvas, and
 //! anything that scrolls sideways (tables, boards, tab strips) and isn't
@@ -47,6 +50,8 @@ struct Gesture {
 thread_local! {
     static GESTURE: RefCell<Option<Gesture>> = const { RefCell::new(None) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// A drawer history entry was pushed and hasn't been left yet.
+    static PUSHED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Installs the document-level touch listeners once.
@@ -66,6 +71,59 @@ pub fn install() {
     on("touchmove", Closure::new(on_move), false);
     on("touchend", Closure::new(|e: TouchEvent| on_end(e, true)), true);
     on("touchcancel", Closure::new(|e: TouchEvent| on_end(e, false)), true);
+    // Leaving the drawer's history entry (Back, or navigating from the drawer)
+    // closes the drawer. Browsers fire `popstate` for every hash change too, so
+    // only act when the drawer pushed an entry.
+    let pop = Closure::<dyn FnMut(web_sys::Event)>::new(|_| {
+        if !PUSHED.with(|p| p.get()) || on_drawer_entry() {
+            return;
+        }
+        PUSHED.with(|p| p.set(false));
+        if let Some(c) = try_ctx() {
+            if c.sidebar_open.get_untracked() {
+                c.sidebar_open.set(false);
+            }
+        }
+    });
+    let _ = w.add_event_listener_with_callback("popstate", pop.as_ref().unchecked_ref());
+    pop.forget();
+}
+
+// ---------------------------------------------------------------- Back button
+//
+// On Android the Back button walks the WebView's history (Tauri goes back while
+// it can, and only then closes the app). So opening the drawer on a phone pushes
+// a history entry for the same URL, marked with `DRAWER_STATE`; Back pops it,
+// which `popstate` turns into closing the drawer, and the page stays put.
+// Closing the drawer any other way pops the entry itself, and navigating from
+// the drawer replaces it (see `state::navigate`), so no Back press is ever spent
+// on a drawer that is no longer open.
+
+const DRAWER_STATE: &str = "codexDrawer";
+
+/// Whether the current history entry is the one pushed for the open drawer.
+pub fn on_drawer_entry() -> bool {
+    window()
+        .history()
+        .ok()
+        .and_then(|h| h.state().ok())
+        .and_then(|s| js_sys::Reflect::get(&s, &DRAWER_STATE.into()).ok())
+        .is_some_and(|v| v.is_truthy())
+}
+
+/// Keeps the drawer's history entry in step with whether it is open.
+/// Call whenever `sidebar_open` changes.
+pub fn sync_history(open: bool) {
+    let Ok(history) = window().history() else { return };
+    if open && is_mobile() && !on_drawer_entry() {
+        let state = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&state, &DRAWER_STATE.into(), &JsValue::TRUE);
+        if history.push_state(&state, "").is_ok() {
+            PUSHED.with(|p| p.set(true));
+        }
+    } else if !open && on_drawer_entry() {
+        let _ = history.back();
+    }
 }
 
 fn sidebar() -> Option<HtmlElement> {

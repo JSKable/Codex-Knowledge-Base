@@ -422,6 +422,9 @@ pub fn touch_page(conn: &Connection, page_id: &str, user_id: &str) {
 // ------------------------------------------------------------------ sanitizer
 
 /// Keep only a small set of inline tags; strip attributes except safe href on <a>.
+/// Notion's palette: text colors (`<span data-color>`) and highlights (`<mark data-color>`).
+pub const TEXT_COLORS: &[&str] = &["gray", "brown", "orange", "yellow", "green", "blue", "purple", "pink", "red"];
+
 pub fn sanitize_inline(html: &str) -> String {
     const ALLOWED: &[&str] = &["b", "strong", "i", "em", "u", "s", "strike", "code", "a", "mark", "br", "span", "sub", "sup"];
     let mut out = String::with_capacity(html.len());
@@ -458,13 +461,19 @@ pub fn sanitize_inline(html: &str) -> String {
                 out.push_str("<a>");
             }
         } else if name == "span" {
-            // spans carry mention chips only
-            match extract_attr(body, "data-mention") {
-                Some(m) => out.push_str(&format!(
+            // spans carry mention chips and text colors only
+            match (extract_attr(body, "data-mention"), extract_attr(body, "data-color").filter(|c| TEXT_COLORS.contains(&c.as_str()))) {
+                (Some(m), _) => out.push_str(&format!(
                     "<span class=\"mention\" data-mention=\"{}\" contenteditable=\"false\">",
                     codex_core::text::escape_html(&m)
                 )),
-                None => out.push_str("<span>"),
+                (None, Some(c)) => out.push_str(&format!("<span data-color=\"{c}\">")),
+                (None, None) => out.push_str("<span>"),
+            }
+        } else if name == "mark" {
+            match extract_attr(body, "data-color").filter(|c| TEXT_COLORS.contains(&c.as_str())) {
+                Some(c) => out.push_str(&format!("<mark data-color=\"{c}\">")),
+                None => out.push_str("<mark>"),
             }
         } else {
             out.push_str(&format!("<{name}>"));

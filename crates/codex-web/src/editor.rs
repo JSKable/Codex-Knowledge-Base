@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlElement;
 
-pub const TEXT_KINDS: &[&str] = &["p", "h1", "h2", "h3", "bullet", "numbered", "todo", "quote", "callout", "code"];
+pub const TEXT_KINDS: &[&str] = &["p", "h1", "h2", "h3", "bullet", "numbered", "todo", "toggle", "quote", "callout", "code"];
 
 pub fn is_text(kind: &str) -> bool {
     TEXT_KINDS.contains(&kind)
@@ -111,6 +111,51 @@ impl Ed {
         if let Some(b) = self.get(id) {
             self.live.send(&WsMsg::Block { from: String::new(), block: b });
         }
+    }
+
+    /// Move a block and what's nested in it to just after `target` and its nested blocks,
+    /// on `target`'s level.
+    pub fn move_after(&self, src: &str, target: &str) {
+        let plan = self.doc.blocks.with_untracked(|v| {
+            let s = v.iter().position(|b| b.id == src)?;
+            let t = v.iter().position(|b| b.id == target)?;
+            let s_end = outline::subtree_end(v, s);
+            if t >= s && t < s_end {
+                return None; // into itself
+            }
+            let t_end = outline::subtree_end(v, t);
+            let after = v[t_end - 1].pos;
+            let before = v.get(t_end).filter(|b| b.id != src).map(|b| b.pos);
+            let delta = outline::indent(&v[t]) as i64 - outline::indent(&v[s]) as i64;
+            Some((v[s..s_end].to_vec(), after, before, delta))
+        });
+        let Some((moving, after, before, delta)) = plan else { return };
+        let n = moving.len() as f64;
+        let hi = before.unwrap_or(after + 1024.0 * (n + 1.0));
+        let step = (hi - after) / (n + 1.0);
+        for (k, mut b) in moving.into_iter().enumerate() {
+            b.pos = after + step * (k as f64 + 1.0);
+            let d = (outline::indent(&b) as i64 + delta).max(0) as usize;
+            outline::set_indent(&mut b.props, d);
+            self.upsert(b);
+        }
+    }
+
+    /// Move a block (with what's nested in it) one level in or out. Returns false when
+    /// that isn't possible.
+    pub fn shift(&self, id: &str, deeper: bool) -> bool {
+        let changes = self.doc.blocks.with_untracked(|v| {
+            let Some(i) = v.iter().position(|b| b.id == id) else { return vec![] };
+            outline::shift(v, i, deeper).into_iter().map(|(j, n)| (v[j].clone(), n)).collect::<Vec<_>>()
+        });
+        if changes.is_empty() {
+            return false;
+        }
+        for (mut b, n) in changes {
+            outline::set_indent(&mut b.props, n);
+            self.upsert(b);
+        }
+        true
     }
 
     pub fn neighbors(&self, id: &str) -> (Option<Block>, Option<Block>) {
@@ -262,6 +307,8 @@ pub const SLASH: &[SlashItem] = &[
     SlashItem { key: "bullet", label: "Bulleted list", hint: "Simple list", icon: "•" },
     SlashItem { key: "numbered", label: "Numbered list", hint: "Ordered steps", icon: "1." },
     SlashItem { key: "todo", label: "To-do", hint: "Track tasks", icon: "☑" },
+    SlashItem { key: "toggle", label: "Toggle list", hint: "Hide content inside", icon: "▸" },
+    SlashItem { key: "columns", label: "Columns", hint: "Two columns side by side", icon: "▥" },
     SlashItem { key: "quote", label: "Quote", hint: "Capture a quote", icon: "❝" },
     SlashItem { key: "callout", label: "Callout", hint: "Highlight info", icon: "💡" },
     SlashItem { key: "code", label: "Code", hint: "Code snippet", icon: "</>" },
@@ -377,16 +424,43 @@ fn run_slash(ed: Ed, block_id: String, key: &str) {
     };
     match key {
         k if is_text(k) => {
+            let ind = outline::indent(&b);
             b.kind = k.into();
             b.props = match k {
                 "todo" => json!({"checked": false}),
                 "callout" => json!({"tone": "info", "emoji": "💡"}),
                 _ => json!({}),
             };
+            outline::set_indent(&mut b.props, ind);
             ed.upsert(b.clone());
             ed.focus(&b.id, true);
         }
         "divider" => set_widget("divider", json!({})),
+        "columns" => {
+            // columns > column > text, twice
+            let d = outline::indent(&b);
+            let at = |n: usize| {
+                let mut p = json!({});
+                outline::set_indent(&mut p, d + n);
+                p
+            };
+            let first_after = if empty {
+                let mut nb = b.clone();
+                nb.kind = "columns".into();
+                nb.text = String::new();
+                nb.props = at(0);
+                ed.upsert(nb.clone());
+                nb.id
+            } else {
+                ed.upsert(b.clone());
+                ed.insert_after(Some(&b.id), "columns", "", at(0))
+            };
+            let c1 = ed.insert_after(Some(&first_after), "column", "", at(1));
+            let t1 = ed.insert_after(Some(&c1), "p", "", at(2));
+            let c2 = ed.insert_after(Some(&t1), "column", "", at(1));
+            ed.insert_after(Some(&c2), "p", "", at(2));
+            ed.focus(&t1, false);
+        }
         "embed" => set_widget("embed", json!({})),
         "status" => set_widget("macro", json!({"macro": "status", "value": "In progress", "color": "blue"})),
         "children" => set_widget("macro", json!({"macro": "children"})),
@@ -534,13 +608,16 @@ fn BlockRow(ed: Ed, id: String, can_edit: bool, nums: Memo<HashMap<String, usize
     });
     let is_hidden = move || hidden.get().contains(&idv.get_value());
     let is_heading = move || matches!(kind.get().as_str(), "h1" | "h2" | "h3");
+    let is_toggle_heading = move || data.get().map(|b| outline::is_heading(&b.kind) && outline::is_toggle(&b)).unwrap_or(false);
+    let depth = move || data.get().map(|b| outline::indent(&b)).unwrap_or(0);
+    let color = move || data.get().and_then(|b| b.props["color"].as_str().map(|c| format!(" bc-{c}"))).unwrap_or_default();
     let drag_over = RwSignal::new(false);
     view! {
-        <div class=move || format!("blk blk-{}", kind.get()) id=format!("b-{}", id)
+        <div class=move || format!("blk blk-{}{}", kind.get(), color()) id=format!("b-{}", id)
             class:hidden=is_hidden
             class:peer-editing=move || !peers_here.get().is_empty()
             class:drag-over=move || drag_over.get()
-            style=move || peers_here.get().first().map(|p| format!("--peer:{}", p.color)).unwrap_or_default()
+            style=move || format!("--indent:{};{}", depth(), peers_here.get().first().map(|p| format!("--peer:{}", p.color)).unwrap_or_default())
             on:dragover=move |ev| { if can_edit { ev.prevent_default(); drag_over.set(true); } }
             on:dragleave=move |_| drag_over.set(false)
             on:drop=move |ev| {
@@ -549,12 +626,7 @@ fn BlockRow(ed: Ed, id: String, can_edit: bool, nums: Memo<HashMap<String, usize
                 let Some(src) = ev.data_transfer().and_then(|d| d.get_data("text/codex-block").ok()) else { return };
                 let target = idv.get_value();
                 if src.is_empty() || src == target { return; }
-                let (_, next) = ed.neighbors(&target);
-                let cur = ed.get(&target).map(|b| b.pos);
-                if let Some(mut b) = ed.get(&src) {
-                    b.pos = text::pos_between(cur, next.map(|n| n.pos));
-                    ed.upsert(b);
-                }
+                ed.move_after(&src, &target);
             }
         >
             {can_edit.then(|| view! {
@@ -568,7 +640,7 @@ fn BlockRow(ed: Ed, id: String, can_edit: bool, nums: Memo<HashMap<String, usize
                 </div>
             })}
             <Show when=is_heading>
-                <button class="collapse-btn" class:collapsed=move || ed.collapsed.get().contains(&idv.get_value())
+                <button class="collapse-btn" class:collapsed=move || ed.collapsed.get().contains(&idv.get_value()) != is_toggle_heading()
                     on:click=move |_| { let id = idv.get_value(); ed.collapsed.update(|c| if c.contains(&id) { c.retain(|x| x != &id) } else { c.push(id.clone()) }); }>
                     <Icon name="chev-down" size=14/>
                 </button>
@@ -680,6 +752,13 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
             }
         }
         let key = ev.key();
+        if key == "Tab" && b.kind != "code" {
+            ev.prevent_default();
+            ed.flush(&id);
+            ed.shift(&id, !ev.shift_key());
+            ed.focus(&id, true);
+            return;
+        }
         if key == "Enter" && !ev.shift_key() {
             if b.kind == "code" && !(ev.meta_key() || ev.ctrl_key()) {
                 ev.prevent_default();
@@ -687,11 +766,18 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
                 return;
             }
             ev.prevent_default();
-            let list = matches!(b.kind.as_str(), "bullet" | "numbered" | "todo");
+            let list = matches!(b.kind.as_str(), "bullet" | "numbered" | "todo" | "toggle");
             if list && text::strip_html(&el.inner_html()).trim().is_empty() {
+                // an empty nested item moves out a level; an empty top-level one ends the list
+                if outline::indent(&b) > 0 && ed.shift(&id, false) {
+                    ed.focus(&id, false);
+                    return;
+                }
                 let mut nb = b.clone();
                 nb.kind = "p".into();
+                let ind = outline::indent(&b);
                 nb.props = json!({});
+                outline::set_indent(&mut nb.props, ind);
                 ed.upsert(nb);
                 ed.focus(&id, false);
                 return;
@@ -701,9 +787,22 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
             cur.text = before;
             ed.flush(&id);
             ed.upsert(cur);
-            let next_kind = if list { b.kind.as_str() } else { "p" };
-            let props = if next_kind == "todo" { json!({"checked": false}) } else { json!({}) };
-            let nid = ed.insert_after(Some(&id), next_kind, &after, props);
+            // the new line goes after what's nested in this block when that's hidden (a closed
+            // toggle), else first inside it, else right after it
+            let last_kid = ed.doc.blocks.with_untracked(|v| {
+                let i = v.iter().position(|x| x.id == id)?;
+                outline::has_children(v, i).then(|| v[outline::subtree_end(v, i) - 1].id.clone())
+            });
+            let closed = outline::is_toggle(&b) && !ed.collapsed.get_untracked().contains(&id);
+            let same = if list { b.kind.as_str() } else { "p" };
+            let (anchor, depth, next_kind) = match last_kid {
+                Some(last) if closed => (last, outline::indent(&b), same),
+                Some(_) => (id.clone(), outline::indent(&b) + 1, if b.kind == "toggle" { "p" } else { same }),
+                None => (id.clone(), outline::indent(&b), same),
+            };
+            let mut props = if next_kind == "todo" { json!({"checked": false}) } else { json!({}) };
+            outline::set_indent(&mut props, depth);
+            let nid = ed.insert_after(Some(&anchor), next_kind, &after, props);
             ed.focus(&nid, false);
             return;
         }
@@ -712,11 +811,19 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
             if !sel_empty {
                 return;
             }
+            if b.kind == "p" && outline::indent(&b) > 0 {
+                ev.prevent_default();
+                ed.shift(&id, false);
+                ed.focus(&id, false);
+                return;
+            }
             if b.kind != "p" {
                 ev.prevent_default();
                 let mut nb = b.clone();
                 nb.kind = "p".into();
+                let ind = outline::indent(&b);
                 nb.props = json!({});
+                outline::set_indent(&mut nb.props, ind);
                 nb.text = clean_html(&el.inner_html());
                 ed.upsert(nb);
                 ed.focus(&id, false);
@@ -825,6 +932,7 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
         "code" => "Code",
         "callout" => "Callout",
         "bullet" | "numbered" => "List item",
+        "toggle" => "Toggle",
         _ => "Type '/' for commands",
     };
     let editable = view! {
@@ -842,7 +950,7 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
                     <input type="checkbox" prop:checked=checked disabled=!can_edit on:change=move |_| {
                         if let Some(mut b) = ed.get(&idv.get_value()) {
                             let c = b.props["checked"].as_bool().unwrap_or(false);
-                            b.props = json!({"checked": !c});
+                            b.props["checked"] = json!(!c);
                             ed.upsert(b);
                         }
                     }/>
@@ -862,10 +970,24 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
                             let tones = [("info", "💡"), ("success", "✅"), ("warning", "⚠️"), ("danger", "🚨")];
                             let cur = b.props["tone"].as_str().unwrap_or("info").to_string();
                             let i = tones.iter().position(|t| t.0 == cur).map(|i| (i + 1) % tones.len()).unwrap_or(0);
-                            b.props = json!({"tone": tones[i].0, "emoji": tones[i].1});
+                            b.props["tone"] = json!(tones[i].0);
+                            b.props["emoji"] = json!(tones[i].1);
                             ed.upsert(b);
                         }
                     }>{emoji}</button>
+                    {editable}
+                </div>
+            }
+            .into_any()
+        }
+        "toggle" => {
+            let open = move || ed.collapsed.get().contains(&idv.get_value());
+            view! {
+                <div class="li toggle-li">
+                    <button class="toggle-btn" class:open=open title="Open or close"
+                        on:click=move |_| { let id = idv.get_value(); ed.collapsed.update(|c| if c.contains(&id) { c.retain(|x| x != &id) } else { c.push(id.clone()) }); }>
+                        <Icon name="chev-down" size=14/>
+                    </button>
                     {editable}
                 </div>
             }

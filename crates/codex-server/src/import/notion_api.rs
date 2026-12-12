@@ -10,6 +10,7 @@ use super::{
     sink::{Sink, LINKED_PAGE},
     ImportBlock, ImportFile, LINK_PREFIX,
 };
+use codex_core::outline::set_indent;
 use codex_core::text::escape_html;
 use codex_core::{ImportReport, ImportSource, RemoteItem};
 use futures::future::BoxFuture;
@@ -242,8 +243,9 @@ pub async fn import(
     items: &[RemoteItem],
     parent: Option<String>,
     progress: Option<Progress>,
+    refresh: bool,
 ) -> Result<ImportReport, (String, ImportReport)> {
-    import_with(sink, http, &api_base(), token, items, progress, parent).await
+    import_with(sink, http, &api_base(), token, items, progress, parent, refresh).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,8 +257,10 @@ pub async fn import_with(
     items: &[RemoteItem],
     progress: Option<Progress>,
     parent: Option<String>,
+    refresh: bool,
 ) -> Result<ImportReport, (String, ImportReport)> {
     let mut b = Builder {
+        refresh,
         c: Client {
             http,
             base: base.into(),
@@ -381,6 +385,8 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 struct Builder<'a> {
     c: Client<'a>,
+    /// Read pages an earlier run finished again, replacing their content.
+    refresh: bool,
     allow_http: bool,
     visited: HashSet<String>,
     sink: Sink,
@@ -451,7 +457,7 @@ impl<'a> Builder<'a> {
             }
             // Already imported?
             if let Some(l) = self.sink.lookup(&id).filter(|l| l.kind == "page") {
-                if l.complete {
+                if l.complete && !self.refresh {
                     self.sink.set_pos(&l.page_id, pos);
                     self.sink.skip(&l.page_id, l.subtree);
                     self.tick(hint.as_deref().unwrap_or("page"));
@@ -461,7 +467,8 @@ impl<'a> Builder<'a> {
                     }
                     return Ok(Some(l.page_id));
                 }
-                // interrupted last time: read it again into the same page
+                // interrupted last time, or refreshing: read it again into the same page
+                self.sink.set_pos(&l.page_id, pos);
                 self.sink.report.pages += 1;
                 return self.fill_page(id, l.page_id).await.map(Some);
             }
@@ -470,6 +477,10 @@ impl<'a> Builder<'a> {
                 if let Some(pid) = self.sink.adopt(parent.as_deref(), title, "page") {
                     self.sink.record(&id, &pid, "page", true, false);
                     self.sink.set_pos(&pid, pos);
+                    if self.refresh {
+                        self.sink.report.pages += 1;
+                        return self.fill_page(id, pid).await.map(Some);
+                    }
                     self.sink.report.skipped += 1;
                     self.tick(title);
                     self.discover(&id, &pid).await?;
@@ -495,6 +506,10 @@ impl<'a> Builder<'a> {
                 if let Some(pid) = self.sink.adopt(parent.as_deref(), &title, "page") {
                     self.sink.record(&id, &pid, "page", true, false);
                     self.sink.set_pos(&pid, pos);
+                    if self.refresh {
+                        self.sink.report.pages += 1;
+                        return self.fill_page(id, pid).await.map(Some);
+                    }
                     self.sink.report.skipped += 1;
                     self.tick(&title);
                     self.discover(&id, &pid).await?;
@@ -526,7 +541,7 @@ impl<'a> Builder<'a> {
         let mut out = vec![];
         let mut child_pos = 1024.0;
         for b in raw {
-            self.block(&b, &mut out, &pid, &mut child_pos, &mut files)
+            self.block(&b, &mut out, &pid, &mut child_pos, &mut files, 0)
                 .await?;
         }
         self.sink.write_page(&id, &pid, out, files)?;
@@ -596,7 +611,7 @@ impl<'a> Builder<'a> {
             if let Some(l) = self
                 .sink
                 .lookup(&id)
-                .filter(|l| l.kind == "database" && l.subtree)
+                .filter(|l| l.kind == "database" && l.subtree && !self.refresh)
             {
                 self.sink.set_pos(&l.page_id, *pos);
                 *pos += 1024.0;
@@ -655,7 +670,7 @@ impl<'a> Builder<'a> {
                 return Ok(None);
             }
             let existing = self.sink.lookup(&id).filter(|l| l.kind == "database");
-            if let Some(l) = existing.as_ref().filter(|l| l.subtree) {
+            if let Some(l) = existing.as_ref().filter(|l| l.subtree && !self.refresh) {
                 self.sink.set_pos(&l.page_id, pos);
                 self.sink.skip(&l.page_id, true);
                 self.tick(&hint);
@@ -691,16 +706,27 @@ impl<'a> Builder<'a> {
             if cols.first().map(|c| c.1 != "title").unwrap_or(true) {
                 cols.insert(0, ("Name".into(), "title".into()));
             }
-            let (rows, capped) = self
-                .c
-                .all(
-                    Method::POST,
-                    &format!("/data_sources/{id}/query"),
-                    json!({}),
-                    MAX_ROWS,
-                )
-                .await
-                .map_err(fatal)?;
+            // Notion's first view decides the column order, the row order and how the
+            // database opens (table, board or cards)
+            let (view, view_count) = self.first_view(&id).await;
+            order_columns(&mut cols, &ds, &view);
+            let sorts = view["sorts"].as_array().filter(|s| !s.is_empty()).cloned();
+            let query = format!("/data_sources/{id}/query");
+            let (rows, capped) = match sorts {
+                Some(s) => match self.c.all(Method::POST, &query, json!({ "sorts": s }), MAX_ROWS).await {
+                    Ok(r) => r,
+                    // a sort Notion won't take back from its own view: fall back to its default order
+                    Err(ApiErr::Fatal(_)) => self.c.all(Method::POST, &query, json!({}), MAX_ROWS).await.map_err(fatal)?,
+                    Err(e) => return Err(fatal(e)),
+                },
+                None => self.c.all(Method::POST, &query, json!({}), MAX_ROWS).await.map_err(fatal)?,
+            };
+            if view_count > 1 {
+                self.sink.report.warnings.push(format!(
+                    "\"{title}\" has {view_count} views in Notion. Codex keeps one view per database, so it opens like the first one (\"{}\").",
+                    view["name"].as_str().unwrap_or("Default view")
+                ));
+            }
             if capped {
                 self.sink.report.warnings.push(format!("\"{title}\" has more than {MAX_ROWS} rows; only the first {MAX_ROWS} were imported."));
             }
@@ -757,6 +783,10 @@ impl<'a> Builder<'a> {
                             .map(|t| t.2.iter().map(|v| v.1.clone()).collect())
                             .collect();
                         self.sink.create_props(&p, &kinds, &values)?;
+                        let group = view["configuration"]["group_by"]["property_id"]
+                            .as_str()
+                            .and_then(|pid| prop_name_by_id(&ds, pid));
+                        self.sink.set_db_view(&p, codex_view(view["type"].as_str().unwrap_or("")), group.as_deref());
                         (p, false)
                     }
                 },
@@ -774,7 +804,7 @@ impl<'a> Builder<'a> {
                 }
                 // the row's own page content
                 match self.sink.lookup(&rid) {
-                    Some(l) if l.subtree => {
+                    Some(l) if l.subtree && !(self.refresh && l.kind == "page") => {
                         if l.kind == "page" {
                             self.sink.set_pos(&l.page_id, row_pos);
                             row_pos += 1024.0;
@@ -785,7 +815,7 @@ impl<'a> Builder<'a> {
                         self.visited.insert(rid.clone());
                         self.sink.set_pos(&l.page_id, row_pos);
                         row_pos += 1024.0;
-                        if l.complete {
+                        if l.complete && !self.refresh {
                             self.discover(&rid, &l.page_id).await?;
                             self.sink.mark(&rid, true, true);
                         } else {
@@ -826,7 +856,7 @@ impl<'a> Builder<'a> {
                 let mut out = vec![];
                 let mut child_pos = 1024.0;
                 for b in raw {
-                    self.block(&b, &mut out, &p, &mut child_pos, &mut files)
+                    self.block(&b, &mut out, &p, &mut child_pos, &mut files, 0)
                         .await?;
                 }
                 self.sink.write_page(&rid, &p, out, files)?;
@@ -838,8 +868,9 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Convert one block (and what's nested in it) into `out`; subpages are imported under
-    /// `pid` at `child_pos` and leave a link behind.
+    /// Convert one block (and what's nested in it) into `out`, at nesting `depth`; subpages
+    /// are imported under `pid` at `child_pos` and leave a link behind.
+    #[allow(clippy::too_many_arguments)]
     fn block<'s>(
         &'s mut self,
         b: &'s Value,
@@ -847,6 +878,7 @@ impl<'a> Builder<'a> {
         pid: &'s str,
         child_pos: &'s mut f64,
         files: &'s mut HashMap<String, ImportFile>,
+        depth: usize,
     ) -> BoxFuture<'s, Result<(), String>> {
         Box::pin(async move {
             let ty = b["type"].as_str().unwrap_or("");
@@ -854,18 +886,28 @@ impl<'a> Builder<'a> {
             let id = norm(b["id"].as_str().unwrap_or(""));
             let has_children = b["has_children"].as_bool().unwrap_or(false);
             let text = || rich(&d["rich_text"]);
-            let mut flatten_children = has_children;
+            let start = out.len();
+            // where this block's children go: one level deeper, on the same level for
+            // containers Notion doesn't draw (synced blocks, tabs...), or nowhere
+            let mut child_depth = Some(depth + 1);
+            // read children from another block (a duplicate synced block shows the original's)
+            let mut children_of = id.clone();
             match ty {
-                "paragraph" => {
-                    let t = text();
-                    if !t.trim().is_empty() {
-                        out.push(ImportBlock::new("p", t));
+                "paragraph" => out.push(ImportBlock::new("p", text())),
+                "heading_1" | "heading_2" | "heading_3" | "heading_4" => {
+                    let kind = match ty {
+                        "heading_1" => "h1",
+                        "heading_2" => "h2",
+                        _ => "h3",
+                    };
+                    let mut blk = ImportBlock::new(kind, text());
+                    if d["is_toggleable"].as_bool().unwrap_or(false) {
+                        blk.props["toggle"] = json!(true);
                     }
+                    out.push(blk);
                 }
-                "heading_1" => out.push(ImportBlock::new("h1", text())),
-                "heading_2" => out.push(ImportBlock::new("h2", text())),
-                "heading_3" | "heading_4" => out.push(ImportBlock::new("h3", text())),
-                "bulleted_list_item" | "toggle" => out.push(ImportBlock::new("bullet", text())),
+                "bulleted_list_item" => out.push(ImportBlock::new("bullet", text())),
+                "toggle" => out.push(ImportBlock::new("toggle", text())),
                 "numbered_list_item" => out.push(ImportBlock::new("numbered", text())),
                 "to_do" => out.push(
                     ImportBlock::new("todo", text())
@@ -879,6 +921,7 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 "code" => {
+                    child_depth = None;
                     let code = plain(&d["rich_text"]);
                     out.push(
                         ImportBlock::new("code", escape_html(&code))
@@ -901,8 +944,9 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "table" => {
-                    flatten_children = false;
+                    child_depth = None;
                     let header = d["has_column_header"].as_bool().unwrap_or(false);
+                    let row_header = d["has_row_header"].as_bool().unwrap_or(false);
                     let rows_raw = self.list(&id).await?;
                     let rows: Vec<Vec<String>> = rows_raw
                         .iter()
@@ -922,12 +966,20 @@ impl<'a> Builder<'a> {
                     out.push(ImportBlock {
                         kind: "table".into(),
                         text: String::new(),
-                        props: json!({ "rows": rows, "header": header, "plain": flat }),
+                        props: json!({ "rows": rows, "header": header, "row_header": row_header, "plain": flat }),
                         file: None,
                     });
                 }
+                "column_list" => out.push(ImportBlock::new("columns", "")),
+                "column" => {
+                    let mut blk = ImportBlock::new("column", "");
+                    if let Some(r) = d["width_ratio"].as_f64().filter(|r| *r > 0.0 && *r <= 1.0) {
+                        blk.props["ratio"] = json!(r);
+                    }
+                    out.push(blk);
+                }
                 "child_page" => {
-                    flatten_children = false;
+                    child_depth = None;
                     let title = d["title"].as_str().map(String::from);
                     let p = *child_pos;
                     *child_pos += 1024.0;
@@ -944,7 +996,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 "child_database" => {
-                    flatten_children = false;
+                    child_depth = None;
                     let title = d["title"].as_str().unwrap_or("").to_string();
                     let made = self
                         .database(id.clone(), title.clone(), pid.to_string(), child_pos)
@@ -974,10 +1026,15 @@ impl<'a> Builder<'a> {
                         ));
                     }
                 }
-                // containers: their content is flattened into the page
-                "column_list" | "column" | "synced_block" | "meeting_notes" | "transcription"
-                | "tab" => {}
-                "table_of_contents" | "breadcrumb" | "template" => {}
+                "synced_block" => {
+                    child_depth = Some(depth);
+                    if let Some(orig) = d["synced_from"]["block_id"].as_str() {
+                        children_of = norm(orig);
+                    }
+                }
+                // containers Notion doesn't draw: their content sits on the same level
+                "meeting_notes" | "transcription" | "tab" => child_depth = Some(depth),
+                "table_of_contents" | "breadcrumb" | "template" => child_depth = None,
                 _ => {
                     if d["rich_text"].is_array() {
                         out.push(ImportBlock::new("p", text()));
@@ -986,13 +1043,49 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            if flatten_children {
-                for c in self.list(&id).await? {
-                    self.block(&c, out, pid, child_pos, files).await?;
+            // what this block added sits at `depth`, in Notion's block color
+            let color = d["color"].as_str().unwrap_or("default");
+            for blk in out.iter_mut().skip(start) {
+                if !blk.props.is_object() {
+                    blk.props = json!({});
+                }
+                set_indent(&mut blk.props, depth);
+                if color != "default" && blk.kind != "callout" && blk.kind != "code" {
+                    blk.props["color"] = json!(color);
+                }
+            }
+            if let (Some(cd), true) = (child_depth, has_children || children_of != id) {
+                let mut kids = self.list(&children_of).await?;
+                if kids.is_empty() && children_of != id && has_children {
+                    // the original isn't shared with the connection: use what the copy shows
+                    kids = self.list(&id).await?;
+                }
+                for c in kids {
+                    self.block(&c, out, pid, child_pos, files, cd).await?;
                 }
             }
             Ok(())
         })
+    }
+
+    /// The first view of a data source (what Notion opens it with) and how many it has.
+    /// Views are optional: anything unexpected just means "no view".
+    async fn first_view(&mut self, ds_id: &str) -> (Value, usize) {
+        let refs = match self
+            .c
+            .all(Method::GET, &format!("/views?data_source_id={ds_id}"), Value::Null, 100)
+            .await
+        {
+            Ok((r, _)) => r,
+            Err(_) => return (Value::Null, 0),
+        };
+        let Some(first) = refs.first().and_then(|v| v["id"].as_str()) else {
+            return (Value::Null, 0);
+        };
+        match self.c.get(&format!("/views/{first}")).await {
+            Ok(v) => (v, refs.len()),
+            Err(_) => (Value::Null, refs.len()),
+        }
     }
 
     async fn media(
@@ -1093,6 +1186,49 @@ fn file_name_from_url(url: &str) -> String {
     } else {
         name
     }
+}
+
+/// Codex has table, board and cards views; Notion's other layouts open as a table.
+fn codex_view(notion: &str) -> &'static str {
+    match notion {
+        "board" => "board",
+        "gallery" => "cards",
+        _ => "table",
+    }
+}
+
+fn prop_name_by_id(ds: &Value, prop_id: &str) -> Option<String> {
+    ds["properties"]
+        .as_object()?
+        .iter()
+        .find(|(_, p)| p["id"].as_str() == Some(prop_id))
+        .map(|(n, _)| n.clone())
+}
+
+/// Columns in the order of Notion's view: the title first, then the visible properties as
+/// the view lists them, then hidden ones (Codex has no per-view hiding), then any the view
+/// doesn't mention, in the order Notion returned them.
+fn order_columns(cols: &mut [(String, String)], ds: &Value, view: &Value) {
+    let Some(order) = view["configuration"]["properties"].as_array() else { return };
+    let rank: HashMap<String, (u8, usize)> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let name = prop_name_by_id(ds, p["property_id"].as_str()?)?;
+            let hidden = !p["visible"].as_bool().unwrap_or(true);
+            Some((name, (hidden as u8, i)))
+        })
+        .collect();
+    cols.sort_by_key(|(name, kind)| {
+        if kind == "title" {
+            (0, 0, 0)
+        } else {
+            match rank.get(name) {
+                Some((h, i)) => (1, *h, *i),
+                None => (1, 2, 0),
+            }
+        }
+    });
 }
 
 fn tone(color: &str) -> &'static str {
@@ -1209,6 +1345,14 @@ fn rich(arr: &Value) -> String {
                 html = format!("<{tag}>{html}</{tag}>");
             }
         }
+        // Notion colors: "red" is a text color, "red_background" a highlight
+        match a["color"].as_str().unwrap_or("default") {
+            "default" => {}
+            c => match c.strip_suffix("_background") {
+                Some(bg) => html = format!("<mark data-color=\"{bg}\">{html}</mark>"),
+                None => html = format!("<span data-color=\"{c}\">{html}</span>"),
+            },
+        }
         if let Some(l) = link {
             let href = if l.starts_with(LINK_PREFIX) {
                 Some(l)
@@ -1248,6 +1392,11 @@ mod tests {
     const SECRET: &str = "44444444444444444444444444444444";
     const P2: &str = "55555555555555555555555555555555";
     const P10: &str = "66666666666666666666666666666666";
+    const LAYOUT: &str = "77777777777777777777777777777777";
+    const SYNC_ORIG: &str = "88888888888888888888888888888888";
+    const SYNC_COPY: &str = "99999999999999999999999999999999";
+    const VIEW1: &str = "abababababababababababababababab";
+    const VIEW2: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 
     fn txt(s: &str) -> Value {
         json!([{ "type": "text", "plain_text": s, "text": { "content": s, "link": null }, "annotations": {} }])
@@ -1282,6 +1431,12 @@ mod tests {
                 || req.headers().get("notion-version").is_some()
         );
         let path = req.uri().path().trim_start_matches("/v1").to_string();
+        let query = req.uri().query().unwrap_or("").to_string();
+        let body: Value = axum::body::to_bytes(req.into_body(), 1 << 20)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
         let row = |id: &str, title: &str, status: &str, done: bool, pts: f64| {
             json!({ "object": "page", "id": id, "parent": { "type": "data_source_id", "data_source_id": DS },
                 "properties": {
@@ -1435,13 +1590,77 @@ mod tests {
             }
             p if p == format!("/data_sources/{DS}") => {
                 json!({ "object": "data_source", "id": DS, "title": txt("Tasks"), "properties": {
-                "Done": { "type": "checkbox" }, "Due": { "type": "date" }, "Name": { "type": "title" },
-                "Points": { "type": "number" }, "Related": { "type": "relation" }, "Status": { "type": "status" } } })
+                "Done": { "id": "d1", "type": "checkbox" }, "Due": { "id": "d2", "type": "date" }, "Name": { "id": "title", "type": "title" },
+                "Points": { "id": "p1", "type": "number" }, "Related": { "id": "r1", "type": "relation" }, "Status": { "id": "s1", "type": "status" } } })
             }
-            p if p == format!("/data_sources/{DS}/query") => list(vec![
-                row(ROW1, "Row one", "Done", true, 3.0),
-                row(ROW2, "Row two", "To do", false, 1.5),
+            // the view sorts by Points, ascending
+            p if p == format!("/data_sources/{DS}/query") => {
+                if body["sorts"][0]["property"] == "Points" {
+                    list(vec![
+                        row(ROW2, "Row two", "To do", false, 1.5),
+                        row(ROW1, "Row one", "Done", true, 3.0),
+                    ])
+                } else {
+                    list(vec![
+                        row(ROW1, "Row one", "Done", true, 3.0),
+                        row(ROW2, "Row two", "To do", false, 1.5),
+                    ])
+                }
+            }
+            "/views" if query.contains(&format!("data_source_id={DS}")) => list(vec![
+                json!({ "object": "view", "id": VIEW1 }),
+                json!({ "object": "view", "id": VIEW2 }),
             ]),
+            "/views" => list(vec![]),
+            p if p == format!("/views/{VIEW1}") => json!({
+                "object": "view", "id": VIEW1, "name": "By status", "type": "board", "data_source_id": DS,
+                "sorts": [{ "property": "Points", "direction": "ascending" }],
+                "configuration": {
+                    "properties": [
+                        { "property_id": "p1", "visible": true },
+                        { "property_id": "s1", "visible": true },
+                        { "property_id": "d1", "visible": false }
+                    ],
+                    "group_by": { "type": "status", "property_id": "s1", "group_by": "group" }
+                }
+            }),
+            p if p == format!("/pages/{LAYOUT}") => {
+                page_obj(LAYOUT, "Layout", json!({ "type": "workspace" }))
+            }
+            p if p == format!("/blocks/{LAYOUT}/children") => list(vec![
+                blk("a1", "toggle", json!({ "rich_text": txt("Toggle") }), true),
+                blk("a2", "heading_2", json!({ "rich_text": txt("Toggle heading"), "is_toggleable": true }), true),
+                blk("a3", "column_list", json!({}), true),
+                blk("a4", "callout", json!({ "rich_text": txt("Note"), "icon": { "type": "emoji", "emoji": "📌" }, "color": "gray_background" }), true),
+                blk("a5", "numbered_list_item", json!({ "rich_text": txt("One") }), true),
+                blk(SYNC_ORIG, "synced_block", json!({ "synced_from": null }), true),
+                blk(SYNC_COPY, "synced_block", json!({ "synced_from": { "type": "block_id", "block_id": SYNC_ORIG } }), true),
+                blk("a6", "paragraph", json!({ "color": "blue_background", "rich_text": [
+                    { "type": "text", "plain_text": "Red", "text": { "content": "Red" }, "annotations": { "color": "red" } },
+                    { "type": "text", "plain_text": " marked", "text": { "content": " marked" }, "annotations": { "color": "yellow_background" } }
+                ] }), false),
+                blk("a7", "heading_4", json!({ "rich_text": txt("Small heading") }), false),
+            ]),
+            "/blocks/a1/children" => list(vec![
+                blk("b1", "paragraph", json!({ "rich_text": txt("Inside toggle") }), false),
+                blk("b2", "bulleted_list_item", json!({ "rich_text": txt("Nested bullet") }), true),
+            ]),
+            "/blocks/b2/children" => list(vec![blk("b3", "bulleted_list_item", json!({ "rich_text": txt("Deeper") }), false)]),
+            "/blocks/a2/children" => list(vec![blk("b4", "paragraph", json!({ "rich_text": txt("Under heading") }), false)]),
+            "/blocks/a3/children" => list(vec![
+                blk("c1", "column", json!({ "width_ratio": 0.3 }), true),
+                blk("c2", "column", json!({ "width_ratio": 0.7 }), true),
+            ]),
+            "/blocks/c1/children" => list(vec![blk("c3", "paragraph", json!({ "rich_text": txt("Left") }), false)]),
+            "/blocks/c2/children" => list(vec![
+                blk("c4", "paragraph", json!({ "rich_text": txt("Right") }), false),
+                blk("c5", "quote", json!({ "rich_text": txt("Quoted") }), false),
+            ]),
+            "/blocks/a4/children" => list(vec![blk("b5", "paragraph", json!({ "rich_text": txt("Callout body") }), false)]),
+            "/blocks/a5/children" => list(vec![blk("b6", "numbered_list_item", json!({ "rich_text": txt("One A") }), false)]),
+            p if p == format!("/blocks/{SYNC_ORIG}/children") => {
+                list(vec![blk("b7", "paragraph", json!({ "rich_text": txt("Synced text") }), false)])
+            }
             p if p == format!("/blocks/{ROW1}/children") => list(vec![]),
             p if p == format!("/blocks/{ROW2}/children") => list(vec![blk(
                 "12",
@@ -1521,6 +1740,16 @@ mod tests {
             items: &[RemoteItem],
             progress: Option<Progress>,
         ) -> Result<ImportReport, (String, ImportReport)> {
+            self.run_with(space, items, progress, false).await
+        }
+
+        async fn run_with(
+            &self,
+            space: &str,
+            items: &[RemoteItem],
+            progress: Option<Progress>,
+            refresh: bool,
+        ) -> Result<ImportReport, (String, ImportReport)> {
             let sink = Sink::new(
                 self.st.clone(),
                 self.user.clone(),
@@ -1537,6 +1766,7 @@ mod tests {
                 items,
                 progress,
                 None,
+                refresh,
             )
             .await
         }
@@ -1683,6 +1913,142 @@ mod tests {
         assert_eq!(again.skipped, 6, "{again:?}");
         assert_eq!(e.count(&sp), 6);
         assert_eq!(again.root_ids.len(), 3);
+    }
+
+    /// (kind, text, props) of a page's blocks, in order.
+    fn blocks(e: &Env, page: &str) -> Vec<(String, String, Value)> {
+        let conn = e.st.db();
+        let mut q = conn
+            .prepare("SELECT kind, text, props FROM blocks WHERE page_id=?1 AND deleted=0 ORDER BY pos")
+            .unwrap();
+        let v = q
+            .query_map([page], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or(Value::Null),
+                ))
+            })
+            .unwrap()
+            .flatten()
+            .collect();
+        v
+    }
+
+    #[tokio::test]
+    async fn keeps_notion_layout() {
+        let e = env().await;
+        let sp = e.space("L");
+        e.run(&sp, &[item(LAYOUT, "Layout", None)], None).await.unwrap();
+        let page = e.page(&sp, "Layout");
+        let got: Vec<(String, String, usize)> = blocks(&e, &page)
+            .into_iter()
+            .map(|(k, t, p)| (k, t, codex_core::outline::indent_of(&p)))
+            .collect();
+        let want: Vec<(&str, &str, usize)> = vec![
+            ("toggle", "Toggle", 0),
+            ("p", "Inside toggle", 1),
+            ("bullet", "Nested bullet", 1),
+            ("bullet", "Deeper", 2),
+            ("h2", "Toggle heading", 0),
+            ("p", "Under heading", 1),
+            ("columns", "", 0),
+            ("column", "", 1),
+            ("p", "Left", 2),
+            ("column", "", 1),
+            ("p", "Right", 2),
+            ("quote", "Quoted", 2),
+            ("callout", "Note", 0),
+            ("p", "Callout body", 1),
+            ("numbered", "One", 0),
+            ("numbered", "One A", 1),
+            // synced blocks aren't drawn: their content sits on the page, in both places
+            ("p", "Synced text", 0),
+            ("p", "Synced text", 0),
+        ];
+        let head: Vec<(&str, &str, usize)> = got
+            .iter()
+            .take(want.len())
+            .map(|(k, t, d)| (k.as_str(), t.as_str(), *d))
+            .collect();
+        assert_eq!(head, want);
+
+        let all = blocks(&e, &page);
+        let find = |text: &str| all.iter().find(|b| b.1.contains(text)).unwrap().clone();
+        assert_eq!(find("Toggle heading").2["toggle"], json!(true));
+        let ratios: Vec<Value> = all
+            .iter()
+            .filter(|b| b.0 == "column")
+            .map(|b| b.2["ratio"].clone())
+            .collect();
+        assert_eq!(ratios, vec![json!(0.3), json!(0.7)]);
+        assert_eq!(find("Note").2["emoji"], json!("📌"));
+        // block and text colors
+        let colored = find("Red");
+        assert_eq!(colored.2["color"], json!("blue_background"));
+        assert!(colored.1.contains("<span data-color=\"red\">Red</span>"), "{}", colored.1);
+        assert!(colored.1.contains("<mark data-color=\"yellow\"> marked</mark>"), "{}", colored.1);
+        assert_eq!(find("Small heading").0, "h3");
+    }
+
+    #[tokio::test]
+    async fn databases_follow_their_first_view() {
+        let e = env().await;
+        let sp = e.space("V");
+        let r = e.run(&sp, &[item(HOME, "Home", None)], None).await.unwrap();
+        let tasks = e.page(&sp, "Tasks");
+        // columns: title, then the view's visible properties in its order, then hidden ones,
+        // then the rest in Notion's order
+        let conn = e.st.db();
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM db_props WHERE db_id=?1 ORDER BY pos")
+            .unwrap()
+            .query_map([&tasks], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(names, ["Name", "Points", "Status", "Done", "Due"]);
+        // rows in the view's sort order
+        let titles: Vec<String> = conn
+            .prepare("SELECT vals FROM db_rows WHERE db_id=?1 ORDER BY pos")
+            .unwrap()
+            .query_map([&tasks], |r| r.get::<_, String>(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        drop(conn);
+        assert!(titles[0].contains("Row two") && titles[1].contains("Row one"), "{titles:?}");
+        // opens as a board grouped by Status
+        let view: String = e.q("SELECT json_extract(props,'$.view') FROM pages WHERE id=?1", [&tasks]);
+        assert_eq!(view, "board");
+        let group: String = e.q("SELECT json_extract(props,'$.group') FROM pages WHERE id=?1", [&tasks]);
+        let status: String = e.q("SELECT id FROM db_props WHERE db_id=?1 AND name='Status'", [&tasks]);
+        assert_eq!(group, status);
+        assert!(r.warnings.iter().any(|w| w.contains("2 views")), "{:?}", r.warnings);
+    }
+
+    #[tokio::test]
+    async fn refresh_rewrites_imported_pages() {
+        let e = env().await;
+        let sp = e.space("R");
+        let items = [item(LAYOUT, "Layout", None)];
+        e.run(&sp, &items, None).await.unwrap();
+        let page = e.page(&sp, "Layout");
+        let n = blocks(&e, &page).len();
+        // an older import flattened everything: simulate it
+        e.st.db()
+            .execute("UPDATE blocks SET props='{}' WHERE page_id=?1", [&page])
+            .unwrap();
+        let skipped = e.run(&sp, &items, None).await.unwrap();
+        assert_eq!((skipped.pages, skipped.skipped), (0, 1));
+        assert!(blocks(&e, &page).iter().all(|b| codex_core::outline::indent_of(&b.2) == 0));
+
+        let again = e.run_with(&sp, &items, None, true).await.unwrap();
+        assert_eq!(again.pages, 1, "{again:?}");
+        assert_eq!(e.count(&sp), 1);
+        let b = blocks(&e, &page);
+        assert_eq!(b.len(), n);
+        assert!(b.iter().any(|b| codex_core::outline::indent_of(&b.2) == 2));
     }
 
     #[tokio::test]

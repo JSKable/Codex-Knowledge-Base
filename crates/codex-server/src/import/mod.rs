@@ -155,7 +155,7 @@ pub async fn remote_run(
 ) -> R<ImportJob> {
     let parent = r.parent_id.clone().filter(|p| !p.is_empty());
     launch_remote(
-        st, a, source, r.token, r.space_id, parent, r.items, r.publish,
+        st, a, source, r.token, r.space_id, parent, r.items, r.publish, r.refresh,
     )
     .map(Json)
 }
@@ -186,6 +186,7 @@ pub async fn job_resume(
         old.parent_id.clone(),
         old.items.clone(),
         old.publish,
+        old.refresh,
     )?;
     jobs::forget(&st, &id);
     Ok(Json(job))
@@ -201,6 +202,7 @@ fn launch_remote(
     parent: Option<String>,
     items: Vec<RemoteItem>,
     publish: bool,
+    refresh: bool,
 ) -> Result<ImportJob, AppError> {
     {
         let conn = st.db();
@@ -230,6 +232,7 @@ fn launch_remote(
             label,
             items: items.clone(),
             publish,
+            refresh,
             ..Default::default()
         },
     );
@@ -244,7 +247,7 @@ fn launch_remote(
             name,
             publish,
         );
-        match notion_api::import(sink, &st.http, &token, &items, parent, Some(progress)).await {
+        match notion_api::import(sink, &st.http, &token, &items, parent, Some(progress), refresh).await {
             Ok(report) => {
                 record_audit(&st, &a, &source, &space_id, &report);
                 jobs::finish(&st, &job_id, report);

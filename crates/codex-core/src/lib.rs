@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub mod outline;
 pub mod text;
 
 // ---------------------------------------------------------------- identity
@@ -112,7 +113,8 @@ pub struct Block {
     pub page_id: String,
     pub pos: f64,
     /// p h1 h2 h3 bullet numbered todo quote callout code divider toggle
-    /// image video embed macro chart flow task
+    /// image video embed macro chart flow task columns column table file.
+    /// Nesting is `props.indent`; see [`outline`].
     pub kind: String,
     /// sanitized inline HTML (b, i, u, s, code, a, mark, br)
     pub text: String,
@@ -310,6 +312,9 @@ pub struct DbData {
     /// row id -> title for rows referenced by relation properties
     pub titles: HashMap<String, String>,
     pub default_view: String,
+    /// Property a board groups by when it opens (empty: the first select).
+    #[serde(default)]
+    pub default_group: String,
 }
 
 // ---------------------------------------------------------------- media
@@ -682,6 +687,9 @@ pub struct ImportJob {
     pub items: Vec<RemoteItem>,
     #[serde(default)]
     pub publish: bool,
+    /// Re-reads pages that were already imported (see `RemoteImportReq::refresh`).
+    #[serde(default)]
+    pub refresh: bool,
     /// The import can be continued: an API import that stopped before finishing.
     #[serde(default)]
     pub resumable: bool,
@@ -720,6 +728,9 @@ pub struct RemoteImportReq {
     pub items: Vec<RemoteItem>,
     #[serde(default = "yes")]
     pub publish: bool,
+    /// Read pages that an earlier run already imported again, replacing their content.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 fn yes() -> bool {

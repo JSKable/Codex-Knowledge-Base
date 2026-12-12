@@ -96,79 +96,122 @@ fn replace_terms(text: &str, terms: &[GlossaryTerm]) -> String {
 }
 
 pub fn numbering(blocks: &[Block]) -> Vec<usize> {
-    let mut n = 0;
-    blocks
-        .iter()
-        .map(|b| {
-            if b.kind == "numbered" {
-                n += 1;
-                n
-            } else {
-                n = 0;
-                0
-            }
-        })
-        .collect()
+    outline::numbering(blocks)
 }
 
-/// Indices hidden because a heading above them is collapsed.
-pub fn hidden_by_collapse(blocks: &[Block], collapsed: &[String]) -> Vec<bool> {
-    let mut hidden = vec![false; blocks.len()];
-    let mut level_hiding: Option<u8> = None;
-    for (i, b) in blocks.iter().enumerate() {
-        let lvl = match b.kind.as_str() {
-            "h1" => Some(1),
-            "h2" => Some(2),
-            "h3" => Some(3),
-            _ => None,
-        };
-        if let (Some(l), Some(h)) = (lvl, level_hiding) {
-            if l <= h {
-                level_hiding = None;
-            }
-        }
-        if level_hiding.is_some() {
-            hidden[i] = true;
-            continue;
-        }
-        if let Some(l) = lvl {
-            if collapsed.contains(&b.id) {
-                level_hiding = Some(l);
-            }
-        }
-    }
-    hidden
+/// Indices hidden by a collapsed heading or a closed toggle. `flipped` holds collapsed
+/// headings and open toggles (see `codex_core::outline`).
+pub fn hidden_by_collapse(blocks: &[Block], flipped: &[String]) -> Vec<bool> {
+    outline::hidden(blocks, flipped)
+}
+
+/// What every block of a read-only document needs to render.
+#[derive(Clone, Copy)]
+struct ReadCtx {
+    blocks: StoredValue<Vec<Block>>,
+    nums: StoredValue<Vec<usize>>,
+    terms: StoredValue<Vec<GlossaryTerm>>,
+    flipped: RwSignal<Vec<String>>,
+    hidden: Memo<Vec<bool>>,
 }
 
 #[component]
 pub fn BlocksView(blocks: Vec<Block>) -> impl IntoView {
     let c = ctx();
-    let collapsed = RwSignal::new(Vec::<String>::new());
+    let flipped = RwSignal::new(Vec::<String>::new());
     let nums = numbering(&blocks);
+    let tree = outline::tree(&blocks);
     let blocks2 = blocks.clone();
-    let hidden = Memo::new(move |_| hidden_by_collapse(&blocks2, &collapsed.get()));
-    let terms = c.glossary.get_untracked();
+    let hidden = Memo::new(move |_| hidden_by_collapse(&blocks2, &flipped.get()));
+    let rc = ReadCtx {
+        blocks: StoredValue::new(blocks),
+        nums: StoredValue::new(nums),
+        terms: StoredValue::new(c.glossary.get_untracked()),
+        flipped,
+        hidden,
+    };
+    view! { <div class="doc read">{tree.into_iter().map(|n| render_node(rc, n)).collect_view()}</div> }
+}
+
+/// One block and, nested inside it, its children.
+fn render_node(rc: ReadCtx, node: outline::Node) -> AnyView {
+    let i = node.index;
+    let b = rc.blocks.with_value(|v| v[i].clone());
+    let kids = move |nodes: Vec<outline::Node>| nodes.into_iter().map(|n| render_node(rc, n)).collect_view();
+    let is_hidden = move || rc.hidden.get().get(i).cloned().unwrap_or(false);
+    match b.kind.as_str() {
+        "columns" => {
+            return view! { <div class="blk-columns" class:hidden=is_hidden>{kids(node.children)}</div> }.into_any();
+        }
+        "column" => {
+            let ratio = b.props["ratio"].as_f64().filter(|r| *r > 0.0).unwrap_or(0.5);
+            return view! { <div class="blk-column" style=format!("flex:{ratio} 1 0")>{kids(node.children)}</div> }.into_any();
+        }
+        _ => {}
+    }
+    let num = rc.nums.with_value(|n| n[i]);
+    let html = rc.terms.with_value(|t| highlight_terms(&b.text, t));
+    let id = b.id.clone();
+    let flip = {
+        let id = id.clone();
+        move |_| rc.flipped.update(|c| if c.contains(&id) { c.retain(|x| x != &id) } else { c.push(id.clone()) })
+    };
+    let flipped = {
+        let id = id.clone();
+        move || rc.flipped.get().contains(&id)
+    };
+    let toggle = outline::is_toggle(&b);
+    let is_heading = outline::is_heading(&b.kind);
+    let color = b.props["color"].as_str().map(|c| format!(" bc-{c}")).unwrap_or_default();
+    let has_kids = !node.children.is_empty();
+    let body: AnyView = match b.kind.as_str() {
+        // nested blocks sit inside the box
+        "callout" => {
+            let tone = b.props["tone"].as_str().unwrap_or("info").to_string();
+            let emoji = b.props["emoji"].as_str().unwrap_or("💡").to_string();
+            view! {
+                <div class=format!("callout {tone}")>
+                    <span class="callout-emoji">{emoji}</span>
+                    <div class="callout-body"><div inner_html=html></div>{has_kids.then(|| view! { <div class="blk-children">{kids(node.children)}</div> })}</div>
+                </div>
+            }
+            .into_any()
+        }
+        "quote" => view! {
+            <blockquote><div inner_html=html></div>{has_kids.then(|| view! { <div class="blk-children">{kids(node.children)}</div> })}</blockquote>
+        }
+        .into_any(),
+        "toggle" => {
+            let open = flipped.clone();
+            view! {
+                <div class="li toggle-li">
+                    <button class="toggle-btn" class:open=open title="Open or close" on:click=flip.clone()><Icon name="chev-down" size=14/></button>
+                    <div inner_html=html></div>
+                </div>
+                {has_kids.then(|| view! { <div class="blk-children">{kids(node.children)}</div> })}
+            }
+            .into_any()
+        }
+        _ => view! {
+            {render_static(&b, &html, num)}
+            {has_kids.then(|| view! { <div class="blk-children">{kids(node.children)}</div> })}
+        }
+        .into_any(),
+    };
     view! {
-        <div class="doc read">
-            {blocks.into_iter().enumerate().map(|(i, b)| {
-                let num = nums[i];
-                let id = b.id.clone();
-                let id2 = b.id.clone();
-                let html = highlight_terms(&b.text, &terms);
-                let is_heading = matches!(b.kind.as_str(), "h1" | "h2" | "h3");
+        <div class=format!("blk blk-{}{color}", b.kind) id=format!("b-{}", b.id) class:hidden=is_hidden>
+            {is_heading.then(|| {
+                let collapsed = move || flipped() != toggle;
                 view! {
-                    <div class=format!("blk blk-{}", b.kind) id=format!("b-{}", b.id) class:hidden=move || hidden.get().get(i).cloned().unwrap_or(false)>
-                        {is_heading.then(|| view! {
-                            <button class="collapse-btn" class:collapsed=move || collapsed.get().contains(&id) on:click=move |_| collapsed.update(|c| if c.contains(&id2) { c.retain(|x| x != &id2) } else { c.push(id2.clone()) })>
-                                <Icon name="chev-down" size=14/>
-                            </button>
-                        })}
-                        {render_static(&b, &html, num)}
-                    </div>
+                    <button class="collapse-btn" class:collapsed=collapsed on:click=flip>
+                        <Icon name="chev-down" size=14/>
+                    </button>
                 }
-            }).collect_view()}
+            })}
+            {body}
         </div>
     }
+    .into_any()
 }
 
 fn render_static(b: &Block, html: &str, num: usize) -> AnyView {
@@ -201,6 +244,9 @@ pub fn BlockWidget(block: Block, editable: bool, #[prop(optional)] on_change: Op
     let b = block.clone();
     match block.kind.as_str() {
         "divider" => view! { <hr class="divider"/> }.into_any(),
+        // in the editor columns show as markers; the read view lays them out side by side
+        "columns" => view! { <div class="col-marker"><Icon name="columns" size=12/>" Columns"</div> }.into_any(),
+        "column" => view! { <div class="col-marker sub">"Column"</div> }.into_any(),
         "image" => {
             let src = b.props["media_id"].as_str().map(media_src).or_else(|| b.props["url"].as_str().map(String::from)).unwrap_or_default();
             let cap = b.props["caption"].as_str().unwrap_or("").to_string();

@@ -1013,3 +1013,49 @@ textarea.wb-text.kind-text { background: var(--surface); }
 .import-job-detail { margin: 6px 0 0 26px; }
 .import-resume { margin: 8px 0 4px 26px; }
 .import-resume-note { margin: 0 0 0 26px; }
+
+/* ---- nesting (props.indent), toggles, columns, Notion colors ---- */
+.doc.editing .blk { margin-left: calc(var(--indent, 0) * 26px); }
+.blk-children { margin-left: 26px; }
+.callout-body { flex: 1; min-width: 0; }
+.callout-body > .blk-children, blockquote > .blk-children { margin-left: 0; font-style: normal; }
+.doc .callout .blk-children .callout { margin: 6px 0; }
+.toggle-li { gap: 4px; }
+.toggle-btn { flex: 0 0 auto; width: 22px; height: 22px; margin-top: 3px; display: flex; align-items: center; justify-content: center; border-radius: 5px; color: var(--muted); transform: rotate(-90deg); transition: transform 0.15s; }
+.toggle-btn.open { transform: none; }
+.toggle-btn:hover { background: var(--hover); color: var(--text); }
+.blk-columns { display: flex; gap: 28px; align-items: flex-start; margin: 4px 0; }
+.blk-column { min-width: 0; }
+@media (max-width: 720px) { .blk-columns { flex-direction: column; gap: 0; } .blk-column { width: 100%; } }
+.col-marker { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); border-top: 1px dashed var(--border); padding-top: 2px; display: flex; align-items: center; gap: 4px; user-select: none; }
+.col-marker.sub { border-top-style: dotted; }
+/* Notion's palette: text colors, highlights, and block colors */
+[data-color="gray"], .bc-gray { color: #9b9b9b; }
+[data-theme="light"] [data-color="gray"], [data-theme="light"] .bc-gray { color: #787774; }
+[data-color="brown"], .bc-brown { color: #ba856f; }
+[data-theme="light"] [data-color="brown"], [data-theme="light"] .bc-brown { color: #9f6b53; }
+[data-color="orange"], .bc-orange { color: #c77d48; }
+[data-theme="light"] [data-color="orange"], [data-theme="light"] .bc-orange { color: #d9730d; }
+[data-color="yellow"], .bc-yellow { color: #ca9849; }
+[data-theme="light"] [data-color="yellow"], [data-theme="light"] .bc-yellow { color: #cb912f; }
+[data-color="green"], .bc-green { color: #529e72; }
+[data-theme="light"] [data-color="green"], [data-theme="light"] .bc-green { color: #448361; }
+[data-color="blue"], .bc-blue { color: #5e87c9; }
+[data-theme="light"] [data-color="blue"], [data-theme="light"] .bc-blue { color: #337ea9; }
+[data-color="purple"], .bc-purple { color: #9d68d3; }
+[data-theme="light"] [data-color="purple"], [data-theme="light"] .bc-purple { color: #9065b0; }
+[data-color="pink"], .bc-pink { color: #d15796; }
+[data-theme="light"] [data-color="pink"], [data-theme="light"] .bc-pink { color: #c14c8a; }
+[data-color="red"], .bc-red { color: #df5452; }
+[data-theme="light"] [data-color="red"], [data-theme="light"] .bc-red { color: #d44c47; }
+.doc mark[data-color] { color: inherit; }
+mark[data-color="gray"], .bc-gray_background { background: rgba(120, 119, 116, 0.16); }
+mark[data-color="brown"], .bc-brown_background { background: rgba(159, 107, 83, 0.16); }
+mark[data-color="orange"], .bc-orange_background { background: rgba(217, 115, 13, 0.16); }
+mark[data-color="yellow"], .bc-yellow_background { background: rgba(203, 145, 47, 0.2); }
+mark[data-color="green"], .bc-green_background { background: rgba(68, 131, 97, 0.16); }
+mark[data-color="blue"], .bc-blue_background { background: rgba(51, 126, 169, 0.16); }
+mark[data-color="purple"], .bc-purple_background { background: rgba(144, 101, 176, 0.16); }
+mark[data-color="pink"], .bc-pink_background { background: rgba(193, 76, 138, 0.16); }
+mark[data-color="red"], .bc-red_background { background: rgba(212, 76, 71, 0.16); }
+.blk[class*="_background"] { padding-left: 6px; padding-right: 6px; }

@@ -98,7 +98,10 @@ pub fn load_db(conn: &Connection, db_id: &str, show_restricted: bool) -> Result<
     let default_view: String = conn
         .query_row("SELECT COALESCE(json_extract(props,'$.view'),'table') FROM pages WHERE id=?1", [db_id], |r| r.get(0))
         .unwrap_or_else(|_| "table".into());
-    Ok(DbData { props, rows, titles, default_view })
+    let default_group: String = conn
+        .query_row("SELECT COALESCE(json_extract(props,'$.group'),'') FROM pages WHERE id=?1", [db_id], |r| r.get(0))
+        .unwrap_or_default();
+    Ok(DbData { props, rows, titles, default_view, default_group })
 }
 
 fn ensure_db(conn: &Connection, id: &str) -> Result<(), AppError> {

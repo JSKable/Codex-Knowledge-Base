@@ -557,21 +557,15 @@ pub fn download(name: &str, content: &str, mime: &str) {
 fn to_markdown(p: &PageFull) -> String {
     let mut out = format!("# {}\n\n", p.meta.title);
     let blocks = p.published.clone().filter(|_| p.meta.kind == "page").unwrap_or_else(|| p.blocks.clone());
-    let mut n = 0;
-    for b in blocks {
+    let nums = outline::numbering(&blocks);
+    for (b, n) in blocks.iter().zip(nums) {
         let t = text::strip_html(&b.text);
-        if b.kind != "numbered" {
-            n = 0;
-        }
         let line = match b.kind.as_str() {
             "h1" => format!("## {t}"),
             "h2" => format!("### {t}"),
             "h3" => format!("#### {t}"),
-            "bullet" => format!("- {t}"),
-            "numbered" => {
-                n += 1;
-                format!("{n}. {t}")
-            }
+            "bullet" | "toggle" => format!("- {t}"),
+            "numbered" => format!("{n}. {t}"),
             "todo" => format!("- [{}] {t}", if b.props["checked"].as_bool().unwrap_or(false) { "x" } else { " " }),
             "quote" => format!("> {t}"),
             "callout" => format!("> {} {t}", b.props["emoji"].as_str().unwrap_or("💡")),
@@ -579,12 +573,37 @@ fn to_markdown(p: &PageFull) -> String {
             "divider" => "---".into(),
             "embed" => b.props["url"].as_str().unwrap_or("").to_string(),
             "image" | "video" => format!("[{}]", b.kind),
+            "columns" | "column" => continue,
             _ => t,
         };
-        out.push_str(&line);
+        // nested blocks: indented under their parent (columns don't add a level)
+        let depth = outline::indent(b);
+        let pad = "    ".repeat(depth.saturating_sub(column_levels(&blocks, b)));
+        out.push_str(&pad);
+        out.push_str(&line.replace('\n', &format!("\n{pad}")));
         out.push_str("\n\n");
     }
     out
+}
+
+/// How many of a block's ancestors are columns or column groups.
+fn column_levels(blocks: &[Block], b: &Block) -> usize {
+    let Some(i) = blocks.iter().position(|x| x.id == b.id) else { return 0 };
+    let mut want = outline::indent(b);
+    let mut n = 0;
+    for x in blocks[..i].iter().rev() {
+        if want == 0 {
+            break;
+        }
+        let d = outline::indent(x);
+        if d < want {
+            if matches!(x.kind.as_str(), "columns" | "column") {
+                n += 1;
+            }
+            want = d;
+        }
+    }
+    n
 }
 
 #[component]

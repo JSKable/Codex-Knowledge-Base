@@ -10,6 +10,7 @@ use axum::{
 use codex_core::*;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 // ------------------------------------------------------------------ errors
@@ -257,27 +258,45 @@ pub fn page_access(conn: &Connection, user: &User, page_id: &str) -> Result<Acce
     let space_id: String = conn.query_row("SELECT space_id FROM pages WHERE id=?1", [page_id], |r| r.get(0))?;
     let chain = ancestors(conn, page_id);
     let now = db::now();
-    // break-glass elevation on this page or an ancestor overrides restrictions
-    for id in &chain {
-        let elevated: bool = conn
+    let mut elevated = |id: &str| -> Result<bool, AppError> {
+        Ok(conn
             .query_row(
                 "SELECT 1 FROM elevations WHERE user_id=?1 AND page_id=?2 AND expires_at>?3",
                 params![user.id, id, now],
                 |_| Ok(true),
             )
             .optional()?
-            .unwrap_or(false);
-        if elevated {
+            .unwrap_or(false))
+    };
+    let mut restrictions = |id: &str| -> Result<Vec<(String, bool)>, AppError> {
+        let mut stmt = conn.prepare_cached("SELECT user_id, can_edit FROM page_restrictions WHERE page_id=?1")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?.filter_map(|x| x.ok()).collect();
+        Ok(rows)
+    };
+    decide_access(user, &chain, || space_role(conn, user, &space_id), &mut elevated, &mut restrictions)
+}
+
+/// The access rules, given a page's ancestor chain (the page first). Shared by
+/// [`page_access`] (one page, queried as it goes) and [`AccessBatch`] (many pages,
+/// from data loaded up front), so both always agree.
+fn decide_access<E>(
+    user: &User,
+    chain: &[String],
+    role: impl FnOnce() -> Option<String>,
+    elevated: &mut impl FnMut(&str) -> Result<bool, E>,
+    restrictions: &mut impl FnMut(&str) -> Result<Vec<(String, bool)>, E>,
+) -> Result<Access, E> {
+    // break-glass elevation on this page or an ancestor overrides restrictions
+    for id in chain {
+        if elevated(id)? {
             return Ok(Access { view: true, comment: true, edit: true, admin: true, elevated: true, restricted: true });
         }
     }
-    let Some(role) = space_role(conn, user, &space_id) else { return Ok(Access::default()) };
+    let Some(role) = role() else { return Ok(Access::default()) };
     let rank = role_rank(&role);
     let mut acc = Access { view: rank >= 1, comment: rank >= 2, edit: rank >= 3, admin: rank >= 4, ..Default::default() };
-    for id in &chain {
-        let mut stmt = conn.prepare_cached("SELECT user_id, can_edit FROM page_restrictions WHERE page_id=?1")?;
-        let rows: Vec<(String, bool)> =
-            stmt.query_map([id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))?.filter_map(|x| x.ok()).collect();
+    for id in chain {
+        let rows = restrictions(id)?;
         if rows.is_empty() {
             continue;
         }
@@ -293,6 +312,88 @@ pub fn page_access(conn: &Connection, user: &User, page_id: &str) -> Result<Acce
         }
     }
     Ok(acc)
+}
+
+/// Access checks for many pages at once. Restrictions, elevations and space roles
+/// are read once, and parent links are cached, instead of several queries per page
+/// and per ancestor: with tens of thousands of pages (a big Notion import), checking
+/// a space's page tree one page at a time held the database for seconds.
+pub struct AccessBatch<'a> {
+    conn: &'a Connection,
+    user: &'a User,
+    elevations: HashSet<String>,
+    restrictions: HashMap<String, Vec<(String, bool)>>,
+    roles: HashMap<String, Option<String>>,
+    parents: HashMap<String, Option<String>>,
+}
+
+impl<'a> AccessBatch<'a> {
+    pub fn new(conn: &'a Connection, user: &'a User) -> Self {
+        let elevations = conn
+            .prepare("SELECT page_id FROM elevations WHERE user_id=?1 AND expires_at>?2")
+            .and_then(|mut s| s.query_map(params![user.id, db::now()], |r| r.get(0)).map(|it| it.filter_map(|x| x.ok()).collect()))
+            .unwrap_or_default();
+        let mut restrictions: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+        if let Ok(mut s) = conn.prepare("SELECT page_id, user_id, can_edit FROM page_restrictions") {
+            if let Ok(rows) = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0))) {
+                for (page, u, edit) in rows.flatten() {
+                    restrictions.entry(page).or_default().push((u, edit));
+                }
+            }
+        }
+        AccessBatch { conn, user, elevations, restrictions, roles: HashMap::new(), parents: HashMap::new() }
+    }
+
+    /// Records parent links already known, so walking ancestors needs no queries.
+    pub fn know(&mut self, pages: &[PageMeta]) {
+        for p in pages {
+            self.parents.insert(p.id.clone(), p.parent_id.clone());
+        }
+    }
+
+    fn parent(&mut self, id: &str) -> Option<String> {
+        if let Some(p) = self.parents.get(id) {
+            return p.clone();
+        }
+        let p = self
+            .conn
+            .query_row("SELECT parent_id FROM pages WHERE id=?1", [id], |r| r.get::<_, Option<String>>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten();
+        self.parents.insert(id.to_string(), p.clone());
+        p
+    }
+
+    /// Same walk as [`ancestors`].
+    fn chain(&mut self, page_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        let mut cur = Some(page_id.to_string());
+        while let Some(id) = cur {
+            if out.contains(&id) || out.len() > 64 {
+                break;
+            }
+            cur = self.parent(&id);
+            out.push(id);
+        }
+        out
+    }
+
+    pub fn access(&mut self, page: &PageMeta) -> Access {
+        let chain = self.chain(&page.id);
+        let (conn, user) = (self.conn, self.user);
+        let role = self.roles.entry(page.space_id.clone()).or_insert_with(|| space_role(conn, user, &page.space_id)).clone();
+        let (elevations, restrictions) = (&self.elevations, &self.restrictions);
+        decide_access::<std::convert::Infallible>(
+            user,
+            &chain,
+            || role,
+            &mut |id| Ok(elevations.contains(id)),
+            &mut |id| Ok(restrictions.get(id).cloned().unwrap_or_default()),
+        )
+        .unwrap_or_default()
+    }
 }
 
 pub fn require_view(conn: &Connection, user: &User, page_id: &str) -> Result<Access, AppError> {
@@ -369,14 +470,45 @@ pub fn query_pages(conn: &Connection, user: &User, where_sql: &str, args: &[&dyn
         .prepare(&sql)
         .and_then(|mut s| s.query_map(args, page_row).map(|it| it.filter_map(|x| x.ok()).collect()))
         .unwrap_or_default();
+    if pages.is_empty() {
+        return pages;
+    }
+    let mut batch = AccessBatch::new(conn, user);
+    batch.know(&pages);
+    let mut labels = labels_for(conn, &pages);
     pages
         .into_iter()
-        .filter(|p| page_access(conn, user, &p.id).map(|a| a.view).unwrap_or(false))
+        .filter(|p| batch.access(p).view)
         .map(|mut p| {
-            p.labels = page_labels(conn, &p.id);
+            p.labels = labels.remove(&p.id).unwrap_or_default();
             p
         })
         .collect()
+}
+
+/// Labels of many pages in one pass (sorted, like [`page_labels`]).
+fn labels_for(conn: &Connection, pages: &[PageMeta]) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    if pages.len() < 50 {
+        for p in pages {
+            let l = page_labels(conn, &p.id);
+            if !l.is_empty() {
+                out.insert(p.id.clone(), l);
+            }
+        }
+        return out;
+    }
+    let want: HashSet<&str> = pages.iter().map(|p| p.id.as_str()).collect();
+    if let Ok(mut s) = conn.prepare("SELECT page_id, label FROM labels ORDER BY label") {
+        if let Ok(rows) = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (id, l) in rows.flatten() {
+                if want.contains(id.as_str()) {
+                    out.entry(id).or_default().push(l);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub const BLOCK_COLS: &str = "id,page_id,pos,kind,text,props,ts,updated_by";
@@ -541,4 +673,126 @@ pub fn mentioned_users(conn: &Connection, text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    fn user(id: &str, role: &str) -> User {
+        User { id: id.into(), role: role.into(), ..Default::default() }
+    }
+
+    /// Random spaces, page trees, memberships, restrictions and elevations.
+    fn random_workspace(rng: &mut StdRng) -> Connection {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        for (i, def) in ["editor", "viewer", "none"].iter().enumerate() {
+            conn.execute("INSERT INTO spaces(id,key,name,default_role,created_at) VALUES(?1,?1,?1,?2,0)", params![format!("s{i}"), def])
+                .unwrap();
+        }
+        for (i, u) in ["admin", "member", "guest", "other"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO users(id,email,name,handle,role,color,created_at) VALUES(?1,?2,?1,?1,?1,'#fff',0)",
+                params![u, format!("{i}@x.io")],
+            )
+            .unwrap();
+        }
+        for u in ["member", "guest"] {
+            for s in 0..3 {
+                let role = ["admin", "editor", "commenter", "viewer", ""][rng.gen_range(0..5)];
+                if !role.is_empty() {
+                    conn.execute("INSERT INTO space_members(space_id,user_id,role) VALUES(?1,?2,?3)", params![format!("s{s}"), u, role]).unwrap();
+                }
+            }
+        }
+        let mut ids: Vec<(String, usize)> = vec![];
+        for i in 0..150 {
+            let s = rng.gen_range(0..3);
+            let siblings: Vec<&String> = ids.iter().filter(|(_, sp)| *sp == s).map(|(id, _)| id).collect();
+            let parent = (!siblings.is_empty() && rng.gen_bool(0.8)).then(|| siblings[rng.gen_range(0..siblings.len())].clone());
+            let id = format!("p{i}");
+            conn.execute(
+                "INSERT INTO pages(id,space_id,parent_id,title,created_by,created_at,updated_by,updated_at) VALUES(?1,?2,?3,?1,'x',0,'x',0)",
+                params![id, format!("s{s}"), parent],
+            )
+            .unwrap();
+            ids.push((id, s));
+        }
+        for (id, _) in &ids {
+            if rng.gen_bool(0.08) {
+                for u in ["member", "guest", "admin", "other"] {
+                    if rng.gen_bool(0.4) {
+                        conn.execute("INSERT INTO page_restrictions(page_id,user_id,can_edit) VALUES(?1,?2,?3)", params![id, u, rng.gen_bool(0.5) as i64])
+                            .unwrap();
+                    }
+                }
+            }
+            if rng.gen_bool(0.03) {
+                let exp = if rng.gen_bool(0.5) { db::now() + 60_000 } else { 1 };
+                conn.execute(
+                    "INSERT INTO elevations(id,user_id,page_id,justification,granted_at,expires_at) VALUES(?1,'member',?2,'',0,?3)",
+                    params![format!("e{id}"), id, exp],
+                )
+                .unwrap();
+            }
+        }
+        conn
+    }
+
+    #[test]
+    fn batch_access_matches_page_access() {
+        for seed in 0..12 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let conn = random_workspace(&mut rng);
+            let pages: Vec<PageMeta> = conn
+                .prepare(&format!("SELECT {PAGE_COLS} FROM pages"))
+                .unwrap()
+                .query_map([], page_row)
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect();
+            for u in [user("admin", "admin"), user("member", "member"), user("guest", "guest")] {
+                // with and without parent links known up front
+                for know in [true, false] {
+                    let mut batch = AccessBatch::new(&conn, &u);
+                    if know {
+                        batch.know(&pages);
+                    }
+                    for p in &pages {
+                        let one = page_access(&conn, &u, &p.id).unwrap();
+                        let many = batch.access(p);
+                        assert_eq!(
+                            (one.view, one.comment, one.edit, one.admin, one.elevated, one.restricted),
+                            (many.view, many.comment, many.edit, many.admin, many.elevated, many.restricted),
+                            "seed {seed}, user {}, page {}",
+                            u.id,
+                            p.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn query_pages_keeps_labels_and_filters_restricted() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute("INSERT INTO spaces(id,key,name,created_at) VALUES('s','S','S',0)", []).unwrap();
+        for i in 0..120 {
+            conn.execute(
+                "INSERT INTO pages(id,space_id,parent_id,title,pos,created_by,created_at,updated_by,updated_at) VALUES(?1,'s',NULL,?1,?2,'x',0,'x',0)",
+                params![format!("p{i}"), i as f64],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO labels(page_id,label) VALUES('p3','zeta'),('p3','alpha'),('p100','x')", []).unwrap();
+        conn.execute("INSERT INTO page_restrictions(page_id,user_id,can_edit) VALUES('p5','someone',1)", []).unwrap();
+        let pages = query_pages(&conn, &user("member", "member"), "space_id=?1 ORDER BY pos", &[&"s"]);
+        assert_eq!(pages.len(), 119);
+        assert!(pages.iter().all(|p| p.id != "p5"));
+        assert_eq!(pages.iter().find(|p| p.id == "p3").unwrap().labels, ["alpha", "zeta"]);
+        assert_eq!(pages.iter().find(|p| p.id == "p100").unwrap().labels, ["x"]);
+        assert!(pages.iter().find(|p| p.id == "p7").unwrap().labels.is_empty());
+    }
 }

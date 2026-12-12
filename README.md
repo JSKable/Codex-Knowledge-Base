@@ -151,6 +151,8 @@ cargo test -p codex-core -p codex-server
 - `e2e2.js`: two users co-editing live docs and whiteboards, databases, sharing and public links.
 - `load.js`: whiteboard load test.
 
+`tests/scale/` seeds a workspace the size of a large Notion import (16,431 pages) and measures how long the app freezes while loading, opening pages and editing titles.
+
 Whiteboard scale was measured with `load.js` against a release build. 200 concurrent collaborators each moved a cursor at 10 Hz and edited a sticky every 2 s:
 - All 200 stayed connected, at about 400k messages/s fanned out.
 - Edit latency to every peer: p50 24 ms, p95 75 ms, p99 102 ms.

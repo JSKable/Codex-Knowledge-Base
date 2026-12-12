@@ -295,53 +295,67 @@ impl Sink {
     /// Point placeholder links at the Codex pages they now resolve to, in the current blocks
     /// and the latest published version of every page in the space that has any. With
     /// `final_pass`, links to pages that were never imported go back to the source.
+    ///
+    /// The work is done one page at a time, each in its own short transaction, so the
+    /// database stays available to everyone else while a large import finishes.
     pub fn fix_links(&self, final_pass: bool) {
-        let conn = self.st.db();
         let marker = format!("%#/import/{}/%", self.source);
-        let pages: Vec<String> = conn
-            .prepare("SELECT DISTINCT b.page_id FROM blocks b JOIN pages p ON p.id=b.page_id WHERE p.space_id=?1 AND b.text LIKE ?2")
-            .and_then(|mut s| s.query_map(params![self.space_id, marker], |r| r.get(0)).map(|it| it.flatten().collect()))
-            .unwrap_or_default();
-        let resolve = |id: &str| -> Option<(String, String)> {
-            conn.query_row(
-                "SELECT p.id, p.title FROM import_links l JOIN pages p ON p.id=l.page_id WHERE l.source=?1 AND l.external_id=?2 AND l.space_id=?3",
-                params![self.source, id, self.space_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let pages: Vec<String> = {
+            let conn = self.st.db();
+            conn.prepare("SELECT DISTINCT b.page_id FROM blocks b JOIN pages p ON p.id=b.page_id WHERE p.space_id=?1 AND b.text LIKE ?2")
+                .and_then(|mut s| s.query_map(params![self.space_id, marker], |r| r.get(0)).map(|it| it.flatten().collect()))
+                .unwrap_or_default()
+        };
+        let re = import_re(&self.source);
+        for batch in pages.chunks(LINK_BATCH) {
+            let conn = self.st.db();
+            let resolve = |id: &str| -> Option<(String, String)> {
+                conn.prepare_cached(
+                    "SELECT p.id, p.title FROM import_links l JOIN pages p ON p.id=l.page_id WHERE l.source=?1 AND l.external_id=?2 AND l.space_id=?3",
+                )
+                .and_then(|mut s| s.query_row(params![self.source, id, self.space_id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
+                .ok()
+                .flatten()
+            };
+            let Ok(tx) = conn.unchecked_transaction() else { continue };
+            for pid in batch {
+                self.fix_page_links(&tx, pid, &re, &resolve, final_pass);
+            }
+            let _ = tx.commit();
+            drop(conn);
+            // The lock isn't fair: pause so requests waiting for the database get it
+            // before the next batch, instead of only after the whole pass.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Resolve one page's links, in its blocks and in its latest published version.
+    fn fix_page_links(&self, tx: &Connection, pid: &str, re: &Regex, resolve: &dyn Fn(&str) -> Option<(String, String)>, final_pass: bool) {
+        for b in &load_blocks(tx, pid) {
+            if let Some(t) = fix_text_with(re, &b.text, &self.source, resolve, final_pass) {
+                let _ = tx.execute("UPDATE blocks SET text=?2 WHERE id=?1", params![b.id, t]);
+            }
+        }
+        // the published version readers see
+        let latest: Option<(String, String)> = tx
+            .query_row("SELECT id, snapshot FROM page_versions WHERE page_id=?1 ORDER BY version DESC LIMIT 1", [pid], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .ok()
-            .flatten()
-        };
-        for pid in pages {
-            let blocks = load_blocks(&conn, &pid);
-            for b in &blocks {
-                if let Some(t) = fix_text(&b.text, &self.source, &resolve, final_pass) {
-                    let _ = conn.execute("UPDATE blocks SET text=?2 WHERE id=?1", params![b.id, t]);
-                }
+            .flatten();
+        let Some((vid, snap)) = latest.filter(|(_, snap)| snap.contains("#/import/")) else { return };
+        let Ok(mut vb) = serde_json::from_str::<Vec<Block>>(&snap) else { return };
+        let mut changed = false;
+        for b in vb.iter_mut() {
+            if let Some(t) = fix_text_with(re, &b.text, &self.source, resolve, final_pass) {
+                b.text = t;
+                changed = true;
             }
-            // the published version readers see
-            let latest: Option<(String, String)> = conn
-                .query_row("SELECT id, snapshot FROM page_versions WHERE page_id=?1 ORDER BY version DESC LIMIT 1", [&pid], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()
-                .ok()
-                .flatten();
-            if let Some((vid, snap)) = latest {
-                if let Ok(mut vb) = serde_json::from_str::<Vec<Block>>(&snap) {
-                    let mut changed = false;
-                    for b in vb.iter_mut() {
-                        if let Some(t) = fix_text(&b.text, &self.source, &resolve, final_pass) {
-                            b.text = t;
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        if let Ok(s) = serde_json::to_string(&vb) {
-                            let _ = conn.execute("UPDATE page_versions SET snapshot=?2 WHERE id=?1", params![vid, s]);
-                        }
-                    }
-                }
+        }
+        if changed {
+            if let Ok(s) = serde_json::to_string(&vb) {
+                let _ = tx.execute("UPDATE page_versions SET snapshot=?2 WHERE id=?1", params![vid, s]);
             }
         }
     }
@@ -393,14 +407,28 @@ pub fn to_placeholders(html: &str, source: &str) -> String {
 }
 
 /// Text used for a link-to-page block until its target is known.
+/// Pages whose links are fixed per transaction (see [`Sink::fix_links`]).
+const LINK_BATCH: usize = 25;
+
 pub const LINKED_PAGE: &str = "↗ Linked Notion page";
 
 /// Resolve placeholders in one block's HTML. Returns None when nothing changed.
 pub fn fix_text(html: &str, source: &str, resolve: &dyn Fn(&str) -> Option<(String, String)>, final_pass: bool) -> Option<String> {
+    fix_text_with(&import_re(source), html, source, resolve, final_pass)
+}
+
+/// [`fix_text`] with the source's link pattern compiled once by the caller.
+fn fix_text_with(
+    re: &Regex,
+    html: &str,
+    source: &str,
+    resolve: &dyn Fn(&str) -> Option<(String, String)>,
+    final_pass: bool,
+) -> Option<String> {
     if !html.contains(&format!("#/import/{source}/")) {
         return None;
     }
-    let out = import_re(source)
+    let out = re
         .replace_all(html, |c: &regex::Captures| {
             let id = &c[1];
             let label = &c[2];
@@ -436,5 +464,97 @@ mod tests {
             to_placeholders(&format!("<a href=\"codex-import:{a}\">x</a>"), "notion-api"),
             format!("<a href=\"#/import/notion-api/{a}\">x</a>")
         );
+    }
+
+    /// A space the size of a large Notion import, with links waiting to be resolved.
+    /// Returns (state, sink, number of pages with links).
+    fn linked_space(pages: usize, linked: usize) -> (S, Sink) {
+        let dir = std::env::temp_dir().join(format!("codex-sink-{}", db::token()));
+        let st = crate::build_state(crate::Config::for_tests(dir)).unwrap();
+        let user = User { id: "u".into(), role: "admin".into(), ..Default::default() };
+        {
+            let conn = st.db();
+            conn.execute("INSERT INTO spaces(id,key,name,created_at) VALUES('s','S','S',0)", []).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..pages {
+                let id = format!("p{i}");
+                let ext = format!("{i:032x}");
+                tx.execute(
+                    "INSERT INTO pages(id,space_id,title,pos,created_by,created_at,updated_by,updated_at) VALUES(?1,'s',?1,0,'u',0,'u',0)",
+                    [&id],
+                )
+                .unwrap();
+                record(&tx, "notion-api", &ext, "s", &id, "page", true, false);
+                let text = if i < linked {
+                    let target = format!("{:032x}", (i * 7 + 1) % pages);
+                    let missing = format!("{:032x}", pages + i);
+                    format!("See <a href=\"#/import/notion-api/{target}\">{LINKED_PAGE}</a> and <a href=\"#/import/notion-api/{missing}\">gone</a>")
+                } else {
+                    "Plain text".to_string()
+                };
+                let mut snap = vec![];
+                for k in 0..4 {
+                    let bid = format!("b{i}-{k}");
+                    let t = if k == 0 { text.clone() } else { format!("Paragraph {k}") };
+                    tx.execute("INSERT INTO blocks(id,page_id,pos,kind,text,ts) VALUES(?1,?2,?3,'p',?4,0)", params![bid, id, k as f64, t]).unwrap();
+                    snap.push(Block { id: bid, page_id: id.clone(), pos: k as f64, kind: "p".into(), text: t, ..Default::default() });
+                }
+                tx.execute(
+                    "INSERT INTO page_versions(id,page_id,version,title,snapshot,created_by,created_at) VALUES(?1,?1,1,?1,?2,'u',0)",
+                    params![id, serde_json::to_string(&snap).unwrap()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let sink = Sink::new(st.clone(), user, "s".into(), "notion-api", "Notion".into(), true);
+        (st, sink)
+    }
+
+    #[test]
+    fn fix_links_resolves_blocks_and_published_versions() {
+        let (st, sink) = linked_space(40, 10);
+        sink.fix_links(false);
+        let conn = st.db();
+        let text: String = conn.query_row("SELECT text FROM blocks WHERE id='b3-0'", [], |r| r.get(0)).unwrap();
+        assert!(text.contains("href=\"#/page/p22\">↗ p22</a>"), "{text}");
+        assert!(text.contains("#/import/notion-api/"), "unresolved link kept until the final pass: {text}");
+        drop(conn);
+        sink.fix_links(true);
+        let conn = st.db();
+        let text: String = conn.query_row("SELECT text FROM blocks WHERE id='b3-0'", [], |r| r.get(0)).unwrap();
+        assert!(!text.contains("#/import/"), "{text}");
+        assert!(text.contains("https://www.notion.so/"), "{text}");
+        let snap: String = conn.query_row("SELECT snapshot FROM page_versions WHERE page_id='p3'", [], |r| r.get(0)).unwrap();
+        assert!(snap.contains("#/page/p22") && !snap.contains("#/import/"), "{snap}");
+        let untouched: String = conn.query_row("SELECT text FROM blocks WHERE id='b20-0'", [], |r| r.get(0)).unwrap();
+        assert_eq!(untouched, "Plain text");
+    }
+
+    /// While links are fixed after a big import, other requests must still get the
+    /// database: measure the longest wait for its lock. Run with
+    /// `cargo test --release -p codex-server fix_links_at_scale -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn fix_links_at_scale() {
+        let (st, sink) = linked_space(16_431, 3_000);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (st2, done2) = (st.clone(), done.clone());
+        let prober = std::thread::spawn(move || {
+            let mut worst = std::time::Duration::ZERO;
+            while !done2.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = std::time::Instant::now();
+                drop(st2.db());
+                worst = worst.max(t.elapsed());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            worst
+        });
+        let t = std::time::Instant::now();
+        sink.fix_links(true);
+        let total = t.elapsed();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let worst = prober.join().unwrap();
+        println!("fix_links: {total:?} total, other requests waited at most {worst:?}");
     }
 }

@@ -24,6 +24,18 @@ pub struct User {
     pub created_at: i64,
 }
 
+/// One row of the admin People list (`GET /api/admin/users`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct AdminUserRow {
+    pub user: User,
+    /// When they last viewed a page (ms), or `None` if they never have, e.g. a new account.
+    #[serde(default)]
+    pub last_seen: Option<i64>,
+    /// Created by SCIM / SSO provisioning rather than locally.
+    #[serde(default)]
+    pub provisioned: bool,
+}
+
 impl User {
     pub fn is_admin(&self) -> bool {
         self.role == "admin"
@@ -808,5 +820,35 @@ impl Default for ServerInfo {
             ai_provider: String::new(),
             flags: vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_user_row_accepts_null_last_seen() {
+        // A user who has never viewed a page: the server sends an explicit null.
+        let json = r##"{"user":{"id":"u1","email":"a@b.c","name":"A","handle":"a","role":"member","color":"#fff","ring":"stable","disabled":false,"created_at":1},"last_seen":null,"provisioned":false}"##;
+        let row: AdminUserRow = serde_json::from_str(json).unwrap();
+        assert_eq!(row.last_seen, None);
+        assert_eq!(row.user.id, "u1");
+    }
+
+    #[test]
+    fn admin_user_row_round_trips() {
+        for last_seen in [None, Some(1_700_000_000_000)] {
+            let row = AdminUserRow { user: User { id: "u".into(), ..Default::default() }, last_seen, provisioned: true };
+            let back: AdminUserRow = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+            assert_eq!(back, row);
+        }
+    }
+
+    #[test]
+    fn admin_user_row_tolerates_missing_fields() {
+        let row: AdminUserRow = serde_json::from_str(r#"{"user":{"id":"u","email":"","name":"","handle":"","role":"","color":"","ring":"","disabled":false,"created_at":0}}"#).unwrap();
+        assert_eq!(row.last_seen, None);
+        assert!(!row.provisioned);
     }
 }

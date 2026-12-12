@@ -43,25 +43,16 @@ pub fn Admin(tab: String) -> impl IntoView {
     .into_any()
 }
 
-#[derive(Clone, serde::Deserialize, Default)]
-struct AdminUser {
-    user: User,
-    #[serde(default)]
-    last_seen: i64,
-    #[serde(default)]
-    provisioned: bool,
-}
-
-fn load_users(list: RwSignal<Option<Vec<AdminUser>>>) {
+fn load_users(list: RwSignal<Option<Vec<AdminUserRow>>>) {
     leptos::task::spawn_local(async move {
-        match api::get::<Vec<AdminUser>>("/api/admin/users").await {
+        match api::get::<Vec<AdminUserRow>>("/api/admin/users").await {
             Ok(u) => list.set(Some(u)),
             Err(e) => ctx().err(e),
         }
     });
 }
 
-fn update_user(id: String, body: Value, list: RwSignal<Option<Vec<AdminUser>>>) {
+fn update_user(id: String, body: Value, list: RwSignal<Option<Vec<AdminUserRow>>>) {
     spawn(async move {
         let _: User = api::put(&format!("/api/admin/users/{id}"), &body).await?;
         load_users(list);
@@ -74,7 +65,7 @@ fn update_user(id: String, body: Value, list: RwSignal<Option<Vec<AdminUser>>>) 
 
 #[component]
 fn Users() -> impl IntoView {
-    let list = RwSignal::new(None::<Vec<AdminUser>>);
+    let list = RwSignal::new(None::<Vec<AdminUserRow>>);
     load_users(list);
     let q = RwSignal::new(String::new());
     let inviting = RwSignal::new(false);
@@ -147,7 +138,7 @@ fn Users() -> impl IntoView {
                                         {["stable", "preview", "canary"].into_iter().map(|r| view! { <option value=r selected=u.user.ring == r>{r}</option> }).collect_view()}
                                     </select>
                                 </td>
-                                <td class="muted xs">{if u.last_seen > 0 { ago(u.last_seen) } else { "never".into() }}</td>
+                                <td class="muted xs">{u.last_seen.filter(|t| *t > 0).map(ago).unwrap_or_else(|| "never".into())}</td>
                                 <td>{if u.provisioned { view! { <span class="chip xs">"SCIM / SSO"</span> }.into_any() } else { view! { <span class="muted xs">"Local"</span> }.into_any() }}</td>
                                 <td>
                                     {(!is_me).then(|| view! {
@@ -469,7 +460,7 @@ fn Integrations() -> impl IntoView {
 
 #[component]
 fn Rings() -> impl IntoView {
-    let list = RwSignal::new(None::<Vec<AdminUser>>);
+    let list = RwSignal::new(None::<Vec<AdminUserRow>>);
     load_users(list);
     let rings = [
         ("canary", "Canary", "Gets new capabilities first. Use for a small internal group that tolerates rough edges."),

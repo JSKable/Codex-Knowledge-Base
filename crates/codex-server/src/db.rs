@@ -132,6 +132,21 @@ CREATE TABLE IF NOT EXISTS task_links (
 );
 CREATE TABLE IF NOT EXISTS vectors (page_id TEXT PRIMARY KEY, vec BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS oidc_states (state TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+-- Which Codex page each imported page/database/row came from, so an import can resume
+-- and a re-run never creates duplicates. complete: its content is written; subtree: all
+-- of its subpages are imported too.
+CREATE TABLE IF NOT EXISTS import_links (
+  source TEXT NOT NULL, external_id TEXT NOT NULL, space_id TEXT NOT NULL, page_id TEXT NOT NULL, kind TEXT NOT NULL,
+  complete INTEGER NOT NULL DEFAULT 0, subtree INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(source, external_id, space_id)
+);
+CREATE INDEX IF NOT EXISTS import_links_page ON import_links(page_id);
+-- Imports run in the background on the server; this is their history for the status list.
+CREATE TABLE IF NOT EXISTS import_jobs (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, space_id TEXT NOT NULL, data TEXT NOT NULL,
+  status TEXT NOT NULL, started_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS import_jobs_space ON import_jobs(space_id, started_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS search_idx USING fts5(page_id UNINDEXED, source UNINDEXED, title, body, tokenize='porter unicode61');
 "#;
 

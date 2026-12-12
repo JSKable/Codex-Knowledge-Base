@@ -80,6 +80,7 @@ pub fn user_name(conn: &Connection, id: &str) -> String {
 }
 
 /// Authenticated caller. Accepts `Authorization: Bearer <token>` or `?token=` (for media/ws).
+#[derive(Clone)]
 pub struct Auth {
     pub user: User,
     pub token: String,

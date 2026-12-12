@@ -649,12 +649,12 @@ pub struct ImportSource {
     pub mode: String,
 }
 
-/// A running or finished import. API imports run in the background because they can
-/// take minutes (Notion allows about three requests a second); the client polls this.
+/// A running or finished import. Every import runs on the server in the background, so it
+/// keeps going when the client that started it closes, and any client can see it.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct ImportJob {
     pub id: String,
-    /// running | done | failed
+    /// running | done | failed | interrupted (the server stopped while it ran)
     pub status: String,
     /// What the import is doing now, e.g. "Reading “Roadmap”" or "Saving pages".
     pub step: String,
@@ -663,6 +663,34 @@ pub struct ImportJob {
     pub report: Option<ImportReport>,
     pub error: Option<String>,
     pub started_at: i64,
+    #[serde(default)]
+    pub finished_at: Option<i64>,
+    /// Importer id, e.g. "notion" or "notion-api".
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub source_name: String,
+    #[serde(default)]
+    pub space_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Short description: the file name, or the titles of the chosen items.
+    #[serde(default)]
+    pub label: String,
+    /// Items chosen for an API import, kept so the import can be resumed.
+    #[serde(default)]
+    pub items: Vec<RemoteItem>,
+    #[serde(default)]
+    pub publish: bool,
+    /// The import can be continued: an API import that stopped before finishing.
+    #[serde(default)]
+    pub resumable: bool,
+}
+
+/// Continue a stopped API import. The token is never stored, so it is asked for again.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ResumeImportReq {
+    pub token: String,
 }
 
 /// A page or database visible through a connected platform's API.
@@ -706,6 +734,9 @@ pub struct ImportReport {
     pub databases: usize,
     pub rows: usize,
     pub files: usize,
+    /// Pages and databases skipped because an earlier run already imported them.
+    #[serde(default)]
+    pub skipped: usize,
     /// Things that could not be imported faithfully (missing files, unsupported content).
     pub warnings: Vec<String>,
 }

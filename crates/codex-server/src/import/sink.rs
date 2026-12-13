@@ -56,7 +56,7 @@ impl Sink {
         let conn = self.st.db();
         let row = conn
             .query_row(
-                "SELECT l.page_id, l.kind, l.complete, l.subtree, p.id FROM import_links l LEFT JOIN pages p ON p.id = l.page_id
+                "SELECT l.page_id, l.kind, l.complete, l.subtree, p.id FROM import_links l LEFT JOIN pages p ON p.id = l.page_id AND p.archived = 0
                  WHERE l.source=?1 AND l.external_id=?2 AND l.space_id=?3",
                 params![self.source, ext, self.space_id],
                 |r| {
@@ -71,7 +71,8 @@ impl Sink {
             .flatten()?;
         match row {
             (l, Some(_)) => Some(l),
-            // the page was deleted in Codex: forget it so it imports again
+            // the page was deleted or archived in Codex: forget it so it imports again
+            // (an archived copy is left alone, and the import makes a fresh page)
             (_, None) => {
                 let _ = conn
                     .execute("DELETE FROM import_links WHERE source=?1 AND external_id=?2 AND space_id=?3", params![self.source, ext, self.space_id]);
@@ -99,7 +100,7 @@ impl Sink {
         let conn = self.st.db();
         let id: Option<String> = conn
             .query_row(
-                "SELECT p.id FROM pages p WHERE p.space_id=?1 AND p.parent_id IS ?2 AND p.title=?3 AND p.kind=?4
+                "SELECT p.id FROM pages p WHERE p.space_id=?1 AND p.parent_id IS ?2 AND p.title=?3 AND p.kind=?4 AND p.archived=0
                    AND NOT EXISTS (SELECT 1 FROM import_links l WHERE l.page_id=p.id AND l.source=?5 AND l.space_id=?1 AND l.kind != 'row')
                  ORDER BY p.created_at LIMIT 1",
                 params![self.space_id, parent, clean_title(title), kind, self.source],

@@ -884,7 +884,10 @@ impl<'a> Builder<'a> {
             let ty = b["type"].as_str().unwrap_or("");
             let d = &b[ty];
             let id = norm(b["id"].as_str().unwrap_or(""));
-            let has_children = b["has_children"].as_bool().unwrap_or(false);
+            // a column list and its columns only exist to hold content, and Notion's docs
+            // don't promise `has_children` on them: always read what's inside
+            let has_children = b["has_children"].as_bool().unwrap_or(false)
+                || matches!(ty, "column_list" | "column");
             let text = || rich(&d["rich_text"]);
             let start = out.len();
             // where this block's children go: one level deeper, on the same level for
@@ -1649,7 +1652,8 @@ mod tests {
             "/blocks/a2/children" => list(vec![blk("b4", "paragraph", json!({ "rich_text": txt("Under heading") }), false)]),
             "/blocks/a3/children" => list(vec![
                 blk("c1", "column", json!({ "width_ratio": 0.3 }), true),
-                blk("c2", "column", json!({ "width_ratio": 0.7 }), true),
+                // Notion doesn't promise `has_children` on columns
+                blk("c2", "column", json!({ "width_ratio": 0.7 }), false),
             ]),
             "/blocks/c1/children" => list(vec![blk("c3", "paragraph", json!({ "rich_text": txt("Left") }), false)]),
             "/blocks/c2/children" => list(vec![
@@ -2049,6 +2053,31 @@ mod tests {
         let b = blocks(&e, &page);
         assert_eq!(b.len(), n);
         assert!(b.iter().any(|b| codex_core::outline::indent_of(&b.2) == 2));
+    }
+
+    #[tokio::test]
+    async fn archived_imports_are_read_again() {
+        let e = env().await;
+        let sp = e.space("A");
+        let items = [item(LAYOUT, "Layout", None)];
+        e.run(&sp, &items, None).await.unwrap();
+        let old = e.page(&sp, "Layout");
+        // an older import flattened everything; then the user archived it
+        e.st.db()
+            .execute("UPDATE blocks SET props='{}' WHERE page_id=?1", [&old])
+            .unwrap();
+        crate::api_pages::archive_tree(&e.st.db(), &old, true).unwrap();
+
+        let r = e.run(&sp, &items, None).await.unwrap();
+        assert_eq!((r.pages, r.skipped), (1, 0), "{r:?}");
+        let new: String = e.q(
+            "SELECT id FROM pages WHERE space_id=?1 AND title='Layout' AND archived=0",
+            [&sp],
+        );
+        assert_ne!(new, old);
+        assert!(blocks(&e, &new).iter().any(|b| codex_core::outline::indent_of(&b.2) == 2));
+        // the archived copy is left as it was
+        assert_eq!(e.q::<i64>("SELECT archived FROM pages WHERE id=?1", [&old]), 1);
     }
 
     #[tokio::test]

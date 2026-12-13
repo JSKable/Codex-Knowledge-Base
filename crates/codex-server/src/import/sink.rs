@@ -152,6 +152,17 @@ impl Sink {
     }
 
     /// Keep sibling order the same as in the source.
+    pub fn parent_of(&self, page_id: &str) -> Option<String> {
+        let conn = self.st.db();
+        conn.query_row("SELECT parent_id FROM pages WHERE id=?1", [page_id], |r| r.get(0)).ok().flatten()
+    }
+
+    /// Move an imported page under `parent` (in the same space), at `pos`.
+    pub fn set_parent(&self, page_id: &str, parent: Option<&str>, pos: f64) {
+        let conn = self.st.db();
+        let _ = conn.execute("UPDATE pages SET parent_id=?2, pos=?3 WHERE id=?1", params![page_id, parent, pos]);
+    }
+
     pub fn set_pos(&self, page_id: &str, pos: f64) {
         let conn = self.st.db();
         let _ = conn.execute("UPDATE pages SET pos=?2 WHERE id=?1", params![page_id, pos]);

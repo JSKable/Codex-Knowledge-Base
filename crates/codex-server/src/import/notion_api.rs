@@ -275,6 +275,8 @@ pub async fn import_with(
         failed_files: vec![],
         progress,
         read: 0,
+        dest: parent.clone(),
+        roots: HashMap::new(),
     };
     // Notion's API doesn't expose the sidebar order of top-level pages; sort them by title,
     // numbers compared as numbers ("4.3 VPN" before "4.10 …"). Subpages keep Notion's order.
@@ -310,7 +312,12 @@ pub async fn import_with(
                     .await?
             };
             match pid {
-                Some(p) => b.sink.report.root_ids.push(p),
+                Some(p) => {
+                    if it.kind != "database" {
+                        b.roots.insert(id.clone(), p.clone());
+                    }
+                    b.sink.report.root_ids.push(p)
+                }
                 None if !b.visited.contains(&id) => b.missing += 1,
                 None => {}
             }
@@ -396,6 +403,13 @@ struct Builder<'a> {
     progress: Option<Progress>,
     /// Pages, rows and databases handled so far, for progress.
     read: usize,
+    /// Where the chosen items go.
+    dest: Option<String>,
+    /// Chosen pages placed at `dest` in this run (Notion id -> Codex id). Notion's search
+    /// doesn't always give a page's parent (more than 5,000 results, or a page inside a
+    /// column or toggle), so a subpage can be chosen as if it were top level; when its
+    /// parent is read, it moves there.
+    roots: HashMap<String, String>,
 }
 
 const CONTAINERS: &[&str] = &[
@@ -441,6 +455,30 @@ impl<'a> Builder<'a> {
             Err(ApiErr::NotFound) => Ok(vec![]),
             Err(e) => Err(fatal(e)),
         }
+    }
+
+    /// A page Notion shows inside `pid`: import it there, or move it there if it was placed
+    /// at the top as a chosen item (in this run or an earlier one).
+    async fn subpage(
+        &mut self,
+        id: String,
+        title: Option<String>,
+        pid: &str,
+        pos: f64,
+    ) -> Result<Option<String>, String> {
+        if let Some(cid) = self.roots.remove(&id) {
+            self.sink.set_parent(&cid, Some(pid), pos);
+            self.sink.report.root_ids.retain(|r| r != &cid);
+            return Ok(Some(cid));
+        }
+        if !self.visited.contains(&id) && self.dest.as_deref() != Some(pid) {
+            if let Some(l) = self.sink.lookup(&id).filter(|l| l.kind == "page") {
+                if self.sink.parent_of(&l.page_id) == self.dest {
+                    self.sink.set_parent(&l.page_id, Some(pid), pos);
+                }
+            }
+        }
+        self.page(id, title, Some(pid.to_string()), pos).await
     }
 
     /// Import one page under `parent` at `pos`; returns its Codex id.
@@ -577,7 +615,7 @@ impl<'a> Builder<'a> {
                         let title = b["child_page"]["title"].as_str().map(String::from);
                         let p = *pos;
                         *pos += 1024.0;
-                        self.page(id, title, Some(pid.to_string()), p).await?;
+                        self.subpage(id, title, pid, p).await?;
                     }
                     "child_database" => {
                         let title = b["child_database"]["title"]
@@ -987,7 +1025,7 @@ impl<'a> Builder<'a> {
                     let p = *child_pos;
                     *child_pos += 1024.0;
                     if self
-                        .page(id.clone(), title.clone(), Some(pid.to_string()), p)
+                        .subpage(id.clone(), title.clone(), pid, p)
                         .await?
                         .is_some()
                     {
@@ -2053,6 +2091,33 @@ mod tests {
         let b = blocks(&e, &page);
         assert_eq!(b.len(), n);
         assert!(b.iter().any(|b| codex_core::outline::indent_of(&b.2) == 2));
+    }
+
+    #[tokio::test]
+    async fn subpages_chosen_as_top_level_go_under_their_parent() {
+        let e = env().await;
+        let parent =
+            |id: &str| -> Option<String> { e.q("SELECT parent_id FROM pages WHERE id=?1", [id]) };
+        // Notion's search didn't give Child's parent, so the picker showed it at the top
+        // and "Select all" sent it on its own; it sorts (and imports) before Home
+        let items = [item(HOME, "Home", None), item(CHILD, "Child", None)];
+        let sp = e.space("O");
+        let r = e.run(&sp, &items, None).await.unwrap();
+        let (home, child) = (e.page(&sp, "Home"), e.page(&sp, "Child"));
+        assert_eq!(parent(&child).as_deref(), Some(home.as_str()));
+        assert_eq!(r.root_ids, vec![home.clone()]);
+        assert_eq!(e.count(&sp), 4, "Home, Child, Tasks, Row two: no duplicates");
+        assert!(e.texts(&home).iter().any(|t| t.contains("Child")), "Home links to Child");
+
+        // an earlier run left it at the top: re-reading Home moves it under Home
+        let sp = e.space("P");
+        e.run(&sp, &[item(CHILD, "Child", None)], None).await.unwrap();
+        let child = e.page(&sp, "Child");
+        assert_eq!(parent(&child), None);
+        e.run(&sp, &[item(HOME, "Home", None)], None).await.unwrap();
+        let home = e.page(&sp, "Home");
+        assert_eq!(parent(&child).as_deref(), Some(home.as_str()));
+        assert_eq!(e.count(&sp), 4);
     }
 
     #[tokio::test]

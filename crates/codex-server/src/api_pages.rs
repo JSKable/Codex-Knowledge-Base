@@ -136,7 +136,13 @@ pub fn page_full(conn: &Connection, user: &User, id: &str, acc: Access) -> Resul
         .optional()?
         .unwrap_or(false);
     let published = if meta.kind == "page" && meta.version > 0 { latest_snapshot(conn, id) } else { None };
+    let layout = conn
+        .query_row("SELECT json_extract(props,'$.width'), json_extract(props,'$.cover') FROM pages WHERE id=?1", [id], |r| {
+            Ok(PageLayout { width: r.get::<_, Option<String>>(0)?.unwrap_or_default(), cover: r.get::<_, Option<String>>(1)?.unwrap_or_default() })
+        })
+        .unwrap_or_default();
     Ok(PageFull {
+        layout,
         blocks: load_blocks(conn, id),
         published,
         can_edit: acc.edit && !meta.archived,
@@ -173,6 +179,8 @@ pub struct PageUpdate {
     pos: Option<f64>,
     labels: Option<Vec<String>>,
     view: Option<String>,
+    width: Option<String>,
+    cover: Option<String>,
 }
 
 pub async fn update_meta(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(u): Json<PageUpdate>) -> R<PageMeta> {
@@ -209,6 +217,22 @@ pub async fn update_meta(State(st): State<S>, a: Auth, Path(id): Path<String>, J
     }
     if let Some(v) = &u.view {
         conn.execute("UPDATE pages SET props=json_set(props,'$.view',?2) WHERE id=?1", params![id, v])?;
+    }
+    if let Some(w) = &u.width {
+        if !["narrow", "normal", "full"].contains(&w.as_str()) {
+            return Err(bad("Width must be narrow, normal or full"));
+        }
+        conn.execute("UPDATE pages SET props=json_set(props,'$.width',?2) WHERE id=?1", params![id, w])?;
+    }
+    if let Some(c) = &u.cover {
+        // a gradient preset ("g:name") or an uploaded image's media id
+        let ok = c.is_empty()
+            || (c.starts_with("g:") && c.len() < 32)
+            || conn.query_row("SELECT 1 FROM media WHERE id=?1", [c], |_| Ok(())).is_ok();
+        if !ok {
+            return Err(bad("Unknown cover image"));
+        }
+        conn.execute("UPDATE pages SET props=json_set(props,'$.cover',?2) WHERE id=?1", params![id, c])?;
     }
     if let Some(labels) = &u.labels {
         let old = page_labels(&conn, &id);

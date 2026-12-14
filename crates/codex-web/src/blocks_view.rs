@@ -453,15 +453,56 @@ pub fn scroll_to_block(id: &str) {
 /// Sticky floating table of contents for long documents.
 #[component]
 pub fn FloatingToc(blocks: Signal<Vec<Block>>) -> impl IntoView {
+    use wasm_bindgen::{closure::Closure, JsCast};
     let heads = Memo::new(move |_| blocks.get().into_iter().filter(|b| matches!(b.kind.as_str(), "h1" | "h2" | "h3")).map(|b| (b.id, b.kind, text::strip_html(&b.text))).collect::<Vec<_>>());
+    // The section being read: the last heading above a line near the top of the view.
+    let active = RwSignal::new(None::<String>);
+    let update = move || {
+        let mut cur = None;
+        for (id, _, _) in heads.get_untracked() {
+            let Some(el) = document().get_element_by_id(&format!("b-{id}")) else { continue };
+            if el.get_bounding_client_rect().top() < 140.0 {
+                cur = Some(id);
+            } else {
+                break;
+            }
+        }
+        if cur.is_none() {
+            cur = heads.get_untracked().first().map(|h| h.0.clone());
+        }
+        if active.get_untracked() != cur {
+            active.set(cur);
+        }
+    };
+    let on_scroll = Closure::<dyn FnMut()>::new(update);
+    let scroller = document().query_selector(".content").ok().flatten();
+    if let Some(sc) = &scroller {
+        let _ = sc.add_event_listener_with_callback("scroll", on_scroll.as_ref().unchecked_ref());
+    }
+    let handle = send_wrapper::SendWrapper::new((scroller, on_scroll));
+    on_cleanup(move || {
+        let (sc, cb) = &*handle;
+        if let Some(sc) = sc {
+            let _ = sc.remove_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
+        }
+    });
+    Effect::new(move |_| {
+        heads.track();
+        request_animation_frame(update);
+    });
     view! {
         <Show when={move || heads.get().len() >= 2}>
-            <aside class="floating-toc">
+            <nav class="floating-toc" aria-label="On this page">
                 <div class="label-sm">"On this page"</div>
-                {move || heads.get().into_iter().map(|(id, kind, t)| view! {
-                    <a class=format!("toc-{kind}") href="javascript:void(0)" on:click=move |_| scroll_to_block(&id)>{t}</a>
+                {move || heads.get().into_iter().map(|(id, kind, t)| {
+                    let (id2, id3) = (id.clone(), id.clone());
+                    view! {
+                        <a class=format!("toc-{kind}") class:active=move || active.get().as_deref() == Some(id2.as_str())
+                            aria-current=move || (active.get().as_deref() == Some(id3.as_str())).then_some("location")
+                            href="javascript:void(0)" on:click=move |_| scroll_to_block(&id)>{t}</a>
+                    }
                 }).collect_view()}
-            </aside>
+            </nav>
         </Show>
     }
 }

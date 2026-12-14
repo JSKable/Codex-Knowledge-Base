@@ -158,6 +158,18 @@ pub struct PageFull {
     pub author_name: String,
     pub editor_name: String,
     pub elevated: bool,
+    /// Page layout: `width` ("narrow" | "normal" | "full") and `cover` (a media id, or a
+    /// gradient name like "g:aurora"; empty for none).
+    #[serde(default)]
+    pub layout: PageLayout,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct PageLayout {
+    #[serde(default)]
+    pub width: String,
+    #[serde(default)]
+    pub cover: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

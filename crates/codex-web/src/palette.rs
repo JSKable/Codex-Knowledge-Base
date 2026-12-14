@@ -4,6 +4,7 @@ use leptos::prelude::*;
 
 #[derive(Clone, PartialEq)]
 struct Item {
+    /// an emoji (page icons), or "i:<name>" for one of the app's line icons
     icon: String,
     title: String,
     sub: String,
@@ -49,19 +50,19 @@ pub fn Palette() -> impl IntoView {
         let text = q.get();
         let mut v: Vec<Item> = vec![];
         if !text.trim().is_empty() && c.ai_enabled() {
-            v.push(Item { icon: "✨".into(), title: format!("Ask AI: “{}”", text.trim()), sub: "Answer from your knowledge base".into(), href: format!("#/ai?q={}", api::enc(text.trim())) });
+            v.push(Item { icon: "i:sparkles".into(), title: format!("Ask AI: “{}”", text.trim()), sub: "Answer from your knowledge base".into(), href: format!("#/ai?q={}", api::enc(text.trim())) });
         }
         for h in hits.get().into_iter().take(8) {
             v.push(Item { icon: kind_icon(&h.kind).into(), title: h.title, sub: format!("{} · {}", h.space_name, h.snippet), href: format!("#/page/{}", h.page_id) });
         }
         if !text.trim().is_empty() {
-            v.push(Item { icon: "🔎".into(), title: format!("See all results for “{}”", text.trim()), sub: "Full search with filters".into(), href: format!("#/search?q={}", api::enc(text.trim())) });
+            v.push(Item { icon: "i:search".into(), title: format!("See all results for “{}”", text.trim()), sub: "Full search with filters".into(), href: format!("#/search?q={}", api::enc(text.trim())) });
         } else {
             for r in recent_searches().into_iter().take(4) {
-                v.push(Item { icon: "🕘".into(), title: r.clone(), sub: "Recent search".into(), href: format!("#/search?q={}", api::enc(&r)) });
+                v.push(Item { icon: "i:history".into(), title: r.clone(), sub: "Recent search".into(), href: format!("#/search?q={}", api::enc(&r)) });
             }
             let ai = c.ai_enabled();
-            for (i, t, h) in [("🏠", "Go to Home", "#/"), ("🧭", "Open Portal", "#/portal"), ("✨", "Ask AI", "#/ai"), ("📖", "Glossary", "#/glossary"), ("⚙️", "Settings", "#/settings")] {
+            for (i, t, h) in [("i:home", "Go to Home", "#/"), ("i:grid", "Open Portal", "#/portal"), ("i:sparkles", "Ask AI", "#/ai"), ("i:book", "Glossary", "#/glossary"), ("i:sliders", "Settings", "#/settings")] {
                 if h == "#/ai" && !ai {
                     continue;
                 }
@@ -100,7 +101,7 @@ pub fn Palette() -> impl IntoView {
                         let href = it.href.clone();
                         view! {
                             <button class="palette-item" class:selected=move || sel.get() == i on:mouseenter=move |_| sel.set(i) on:click=move |_| go(href.clone())>
-                                <span class="palette-icon">{it.icon.clone()}</span>
+                                <span class="palette-icon" aria-hidden="true">{match it.icon.strip_prefix("i:") { Some(n) => view! { <Icon name=n.to_string() size=17/> }.into_any(), None => it.icon.clone().into_any() }}</span>
                                 <span class="grow min0">
                                     <div class="truncate">{it.title.clone()}</div>
                                     {(!it.sub.is_empty()).then(|| view! { <div class="muted xs truncate">{it.sub.clone()}</div> })}
@@ -307,7 +308,7 @@ pub fn SearchPage(q: String) -> impl IntoView {
             <div class="search-layout">
                 <div class="results" id="search-results" role="listbox" aria-label="Results">
                     {move || match hits.get() {
-                        None => view! { <div class="skeleton"></div> }.into_any(),
+                        None => view! { <Skeleton kind="list" rows=4/> }.into_any(),
                         Some(h) if h.is_empty() && query.get().trim().is_empty() && !filtered() => view! {
                             <div class="empty">"Type to search pages, whiteboards, databases, comments and attachments. Use ↑ ↓ to move through results and ↵ to open."</div>
                         }.into_any(),

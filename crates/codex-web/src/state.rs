@@ -334,3 +334,41 @@ pub fn typing_in_field(ev: &web_sys::KeyboardEvent) -> bool {
     matches!(tag.as_str(), "input" | "textarea" | "select")
         || el.closest("[contenteditable=true], [contenteditable=''], .modal, .popover").ok().flatten().is_some()
 }
+
+/// Say something to screen-reader users (polite live region in the shell).
+pub fn announce(text: &str) {
+    if let Some(el) = document().get_element_by_id("announcer") {
+        // clear first so repeating the same words is announced again
+        el.set_text_content(Some(""));
+        let t = text.to_string();
+        set_timeout(move || el.set_text_content(Some(&t)), std::time::Duration::from_millis(60));
+    }
+}
+
+/// A loading placeholder shaped like what's coming: `page`, `list`, `cards` or `table`.
+#[component]
+pub fn Skeleton(#[prop(into)] kind: String, #[prop(default = 4)] rows: usize) -> impl IntoView {
+    let body = match kind.as_str() {
+        "page" => view! {
+            <div class="sk sk-line w40 tall"></div>
+            <div class="sk sk-line w25 thin"></div>
+            {[92usize, 100, 86, 97, 64, 0, 88, 95, 70].into_iter().map(|w| if w == 0 { view! { <div class="sk-gap"></div> }.into_any() } else { view! { <div class="sk sk-line" style=format!("width:{w}%")></div> }.into_any() }).collect_view()}
+        }
+        .into_any(),
+        "cards" => view! { <div class="sk-cards">{(0..rows.max(3)).map(|_| view! { <div class="sk sk-card"></div> }).collect_view()}</div> }.into_any(),
+        "table" => view! {
+            <div class="sk-table">
+                <div class="sk sk-line thin w100"></div>
+                {(0..rows).map(|i| view! { <div class="sk-tr"><div class="sk sk-line" style=format!("width:{}%", 30 + (i * 17) % 25)></div><div class="sk sk-line w15"></div><div class="sk sk-line w20"></div></div> }).collect_view()}
+            </div>
+        }
+        .into_any(),
+        _ => view! {
+            {(0..rows).map(|i| view! {
+                <div class="sk-row"><div class="sk sk-dot"></div><div class="grow"><div class="sk sk-line" style=format!("width:{}%", 45 + (i * 23) % 40)></div><div class="sk sk-line thin w25"></div></div></div>
+            }).collect_view()}
+        }
+        .into_any(),
+    };
+    view! { <div class="skeleton-wrap" aria-busy="true"><span class="sr-only">"Loading…"</span>{body}</div> }
+}

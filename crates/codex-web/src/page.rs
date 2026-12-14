@@ -70,7 +70,7 @@ pub fn PageView(
             // re-mount the body only when the page identity/kind changes, not on every reload
             let key = page.with(|p| p.as_ref().map(|p| format!("{}:{}", p.meta.id, p.meta.kind)));
             match key {
-                None => view! { <div class="page-wrap"><div class="skeleton title"></div><div class="skeleton"></div><div class="skeleton"></div></div> }.into_any(),
+                None => view! { <div class="page-wrap"><Skeleton kind="page"/></div> }.into_any(),
                 Some(_) => {
                     let full = page.get_untracked().unwrap();
                     view! { <PageBody initial=full page=page reload=rev comment=comment.get_value() row=row.get_value() embed=embed/> }.into_any()
@@ -602,7 +602,8 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                 </Show>
                 <div class=move || format!("page-content width-{}", if layout.get().width.is_empty() { "normal".to_string() } else { layout.get().width })
                     class:wide=!is_doc class:has-cover=move || !layout.get().cover.is_empty()>
-                    <div class="page-head">
+                    // boards and databases need the room: a one-line header
+                    <div class="page-head" class:compact=!is_doc>
                         {(can_edit && is_doc).then(|| view! {
                             <div class="head-actions">
                                 <Show when=move || layout.get().cover.is_empty()>
@@ -730,16 +731,23 @@ fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Call
     };
     let archive = move |_| {
         close.run(());
-        if !confirm("Archive this page and everything under it? You can restore it from the space's archive.") {
-            return;
-        }
         let id = id.get_value();
         let space = page.get_untracked().map(|p| p.space.id).unwrap_or_default();
+        let title = page.get_untracked().map(|p| p.meta.title).unwrap_or_default();
         spawn(async move {
             let _: serde_json::Value = api::post(&format!("/api/pages/{id}/archive"), &json!({})).await?;
-            ctx().ok("Archived");
             ctx().tree_rev.update(|r| *r += 1);
             navigate(&format!("/space/{space}"));
+            // archiving is reversible: offer it right away (also in the space's Archive tab)
+            ctx().toast_action("ok", format!("Archived “{title}”"), "Undo", Callback::new(move |_| {
+                let id = id.clone();
+                spawn(async move {
+                    let _: serde_json::Value = api::post(&format!("/api/pages/{id}/restore"), &json!({})).await?;
+                    ctx().tree_rev.update(|r| *r += 1);
+                    navigate(&format!("/page/{id}"));
+                    Ok(())
+                });
+            }));
             Ok(())
         });
     };
@@ -938,7 +946,7 @@ fn TasksPanel(page_id: String, on_close: Callback<()>) -> impl IntoView {
         <div class="panel-head"><h3>"Linked tasks"</h3><button class="icon-btn" on:click=move |_| on_close.run(())><Icon name="x"/></button></div>
         <p class="muted sm">"Highlight text in the editor and choose ✅ to turn it into a task in a database or an external tracker."</p>
         {move || match tasks.get() {
-            None => view! { <div class="skeleton"></div> }.into_any(),
+            None => view! { <Skeleton kind="list" rows=3/> }.into_any(),
             Some(t) if t.is_empty() => view! { <div class="empty sm">"No tasks created from this page yet."</div> }.into_any(),
             Some(t) => t.into_iter().map(|t| view! {
                 <div class="task-card">

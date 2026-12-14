@@ -97,7 +97,7 @@ const B = process.argv[2] || 'http://localhost:8099/';
     assert.ok(created < 300, 'create user: HTTP ' + created);
     await page.goto(B + '#/admin'); await page.waitForTimeout(1200);
     const toasts = await page.$$eval('.toast', ts => ts.map(t => t.textContent));
-    assert.deepEqual(toasts.filter(t => /Bad response/.test(t)), []);
+    assert.deepEqual(toasts.filter(t => /Bad response|doesn.t understand/.test(t)), []);
     const row = await page.locator('tr', { hasText: 'newbie@example.com' }).textContent();
     assert.match(row, /never/);
   });

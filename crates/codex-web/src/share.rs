@@ -245,7 +245,10 @@ pub fn ShareDialog(page: PageFull, on_close: Callback<()>) -> impl IntoView {
                                                     {l.include_children.then_some(" · includes child pages")}
                                                 </span>
                                             </div>
-                                            {(!expired).then(|| view! { <button class="btn sm" on:click=move |_| { copy_text(&url2); ctx().ok("Link copied"); }><Icon name="link" size=14/>"Copy"</button> })}
+                                            {(!expired).then(|| { let url3 = url2.clone(); view! {
+                                                <button class="btn sm" on:click=move |_| { copy_text(&url2); ctx().ok("Link copied"); }><Icon name="link" size=14/>"Copy"</button>
+                                                {can_share_natively().then(|| view! { <button class="btn sm" on:click=move |_| share_natively("", &url3)><Icon name="share" size=14/>"Share…"</button> })}
+                                            } })}
                                             <button class="btn sm ghost danger" on:click=move |_| revoke(tok.clone())>{if expired { "Remove" } else { "Revoke" }}</button>
                                         </div>
                                     }
@@ -260,7 +263,8 @@ pub fn ShareDialog(page: PageFull, on_close: Callback<()>) -> impl IntoView {
                         view! {
                             <div class="share-section">
                                 <label class="field">"Link for people with access"
-                                    <div class="row gap"><input class="input grow" readonly=true prop:value=internal/><button class="btn sm" on:click=move |_| { copy_text(&i2); ctx().ok("Copied"); }>"Copy"</button></div>
+                                    <div class="row gap"><input class="input grow" readonly=true prop:value=internal/><button class="btn sm" on:click={ let i2 = i2.clone(); move |_| { copy_text(&i2); ctx().ok("Copied"); } }>"Copy"</button>
+                                        {can_share_natively().then(|| { let i3 = i2.clone(); view! { <button class="btn sm" on:click=move |_| share_natively(&document().title(), &i3)><Icon name="share" size=14/>"Share…"</button> } })}</div>
                                 </label>
                                 <label class="field">"Embed code (respects permissions)"
                                     <div class="row gap"><input class="input grow" readonly=true prop:value=embed/><button class="btn sm" on:click=move |_| { copy_text(&e2); ctx().ok("Copied"); }>"Copy"</button></div>
@@ -276,4 +280,29 @@ pub fn ShareDialog(page: PageFull, on_close: Callback<()>) -> impl IntoView {
 
 fn link_url(token: &str) -> String {
     format!("{}/#/s/{}", origin(), token)
+}
+
+/// Phones and some desktops have a system share sheet (Messages, Mail, Slack…).
+pub fn can_share_natively() -> bool {
+    web_sys::window().map(|w| js_sys::Reflect::has(&w.navigator(), &"share".into()).unwrap_or(false)).unwrap_or(false)
+}
+
+/// Open the system share sheet for a link; falls back to copying it.
+pub fn share_natively(title: &str, url: &str) {
+    use wasm_bindgen::JsCast;
+    let Some(nav) = web_sys::window().map(|w| w.navigator()) else { return };
+    let data = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&data, &"url".into(), &url.into());
+    if !title.is_empty() {
+        let _ = js_sys::Reflect::set(&data, &"title".into(), &title.into());
+    }
+    let share = js_sys::Reflect::get(&nav, &"share".into()).ok().and_then(|f| f.dyn_into::<js_sys::Function>().ok());
+    match share.and_then(|f| f.call1(&nav, &data).ok()) {
+        // dismissing the sheet rejects the promise: nothing to report
+        Some(p) => { if let Ok(p) = p.dyn_into::<js_sys::Promise>() { leptos::task::spawn_local(async move { let _ = wasm_bindgen_futures::JsFuture::from(p).await; }); } }
+        None => {
+            crate::state::copy_text(url);
+            crate::state::ctx().ok("Link copied");
+        }
+    }
 }

@@ -122,7 +122,7 @@ pub fn CommentsPanel(
         })}
         <div class="comment-list">
             {move || match list.get() {
-                None => view! { <div class="skeleton"></div> }.into_any(),
+                None => view! { <Skeleton kind="list" rows=3/> }.into_any(),
                 Some(_) if visible.get().is_empty() => view! {
                     <div class="empty sm">{move || match filter.get().as_str() {
                         "open" if counts.get().1 > 0 => "No open comments. Resolved ones are under “Resolved”.",

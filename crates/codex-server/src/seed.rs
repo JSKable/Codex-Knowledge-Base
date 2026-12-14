@@ -192,5 +192,8 @@ pub fn seed_if_empty(conn: &Connection) -> rusqlite::Result<()> {
         ],
     )?;
     search::reindex_all(conn);
+    // remember what the demo is, so an admin can remove it later (the first admin takes
+    // ownership of it, so created_by can't tell)
+    conn.execute_batch("INSERT OR IGNORE INTO sample_content (kind, id) SELECT 'space', id FROM spaces; INSERT OR IGNORE INTO sample_content (kind, id) SELECT 'page', id FROM pages;")?;
     Ok(())
 }

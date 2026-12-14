@@ -164,6 +164,7 @@ pub fn router(state: S) -> Router {
         .route("/api/spaces/{id}/members", get(sp::members).put(sp::set_member))
         // pages
         .route("/api/templates", get(pg::templates))
+        .route("/api/templates/{id}/preview", get(pg::template_preview))
         .route("/api/labels", get(pg::all_labels))
         .route("/api/pages", post(pg::create))
         .route("/api/pages/{id}", get(pg::get_page).put(pg::update_meta).delete(pg::delete_page))
@@ -254,6 +255,8 @@ pub fn router(state: S) -> Router {
         .route("/api/admin/users/{id}/reset-password", post(ad::reset_password))
         .route("/api/admin/settings", get(ad::get_settings).put(ad::put_settings))
         .route("/api/admin/audit", get(ad::audit_list))
+        .route("/api/admin/audit/actions", get(ad::audit_actions))
+        .route("/api/admin/sample-content", get(ad::sample_content).delete(ad::remove_sample_content))
         .route("/api/admin/audit/verify", get(ad::verify_audit))
         .route("/api/admin/elevations", get(ad::elevations))
         .route("/api/admin/scim-token", post(ad::scim_token))

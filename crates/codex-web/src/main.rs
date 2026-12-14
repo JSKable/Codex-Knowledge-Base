@@ -8,6 +8,7 @@ mod automations;
 mod blocks_view;
 mod charts;
 mod comments;
+mod confirm;
 mod database;
 mod editor;
 mod glossary;
@@ -160,6 +161,7 @@ fn App() -> impl IntoView {
     });
     on_cleanup(move || handle.remove());
 
+    crate::settings::apply_display_prefs();
     // theme
     Effect::new(move |_| {
         let t = c.theme.get();
@@ -263,9 +265,13 @@ fn App() -> impl IntoView {
 fn Toasts() -> impl IntoView {
     let c = ctx();
     view! {
-        <div class="toasts">
+        <div class="toasts" aria-live="polite" aria-relevant="additions">
             <For each=move || c.toasts.get() key=|t| t.id let:t>
-                <div class=format!("toast toast-{}", t.kind) role="status">
+                // errors interrupt; the rest wait their turn. The icon says the kind too, not
+                // only the colour.
+                <div class=format!("toast toast-{}", t.kind) role=if t.kind == "err" || t.kind == "error" { "alert" } else { "status" }>
+                    <span class="toast-icon" aria-hidden="true">{match t.kind.as_str() { "err" | "error" => "⚠", "ok" => "✓", _ => "ℹ" }}</span>
+                    <span class="sr-only">{match t.kind.as_str() { "err" | "error" => "Error: ", "ok" => "Done: ", _ => "" }}</span>
                     <span>{t.text.clone()}</span>
                     {t.action.clone().map(|label| {
                         let id = t.id;

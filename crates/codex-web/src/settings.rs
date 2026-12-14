@@ -79,8 +79,9 @@ pub fn Settings() -> impl IntoView {
             <div class="card">
                 <h3>"Appearance"</h3>
                 <div class="seg">
-                    {["dark", "light"].into_iter().map(|t| view! { <button class:active=move || c.theme.get() == t on:click=move |_| c.theme.set(t.into())><Icon name=if t == "dark" { "moon" } else { "sun" } size=14/>{if t == "dark" { "Dark" } else { "Light" }}</button> }).collect_view()}
+                    {["dark", "light"].into_iter().map(|t| view! { <button class:active=move || c.theme.get() == t aria-pressed=move || (c.theme.get() == t).to_string() on:click=move |_| c.theme.set(t.into())><Icon name=if t == "dark" { "moon" } else { "sun" } size=14/>{if t == "dark" { "Dark" } else { "Light" }}</button> }).collect_view()}
                 </div>
+                <TextSize/>
             </div>
             <div class="card">
                 <h3>"Password"</h3>
@@ -200,5 +201,44 @@ fn NotificationPrefs() -> impl IntoView {
                 }
             })}
         </div>
+    }
+}
+
+/// Text size and motion, remembered on this device.
+#[component]
+fn TextSize() -> impl IntoView {
+    let size = RwSignal::new(api::store_get("codex.textsize").unwrap_or_else(|| "md".into()));
+    let calm = RwSignal::new(api::store_get("codex.motion").as_deref() == Some("reduce"));
+    let sizes = [("sm", "Small"), ("md", "Default"), ("lg", "Large"), ("xl", "Larger")];
+    view! {
+        <div class="field">
+            <span class="label-sm" id="text-size-label">"Text size"</span>
+            <div class="seg" role="group" aria-labelledby="text-size-label">
+                {sizes.into_iter().map(|(k, l)| view! {
+                    <button class:active=move || size.get() == k aria-pressed=move || (size.get() == k).to_string()
+                        style=format!("font-size:{}", match k { "sm" => "12px", "lg" => "15px", "xl" => "16.5px", _ => "13.5px" })
+                        on:click=move |_| { size.set(k.into()); api::store_set("codex.textsize", k); apply_display_prefs(); }>{l}</button>
+                }).collect_view()}
+            </div>
+        </div>
+        <label class="toggle-row"><span class="grow">"Reduce motion"<span class="muted xs block">"Turn off animations, also when your device doesn't ask for it."</span></span>
+            <label class="switch"><input type="checkbox" prop:checked=move || calm.get() on:change=move |_| {
+                let on = !calm.get_untracked();
+                calm.set(on);
+                if on { api::store_set("codex.motion", "reduce") } else { api::store_del("codex.motion") }
+                apply_display_prefs();
+            }/><span></span></label></label>
+    }
+}
+
+/// Put the saved text size and motion preference on the page.
+pub fn apply_display_prefs() {
+    if let Some(el) = document().document_element() {
+        let size = api::store_get("codex.textsize").unwrap_or_else(|| "md".into());
+        let _ = el.set_attribute("data-text", &size);
+        match api::store_get("codex.motion").as_deref() {
+            Some("reduce") => { let _ = el.set_attribute("data-motion", "reduce"); }
+            _ => { let _ = el.remove_attribute("data-motion"); }
+        }
     }
 }

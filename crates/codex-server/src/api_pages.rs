@@ -8,6 +8,19 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// `GET /api/templates/{id}/preview`: the blocks a page template starts with.
+pub async fn template_preview(_a: Auth, Path(id): Path<String>) -> R<Vec<Block>> {
+    if !templates::list().iter().any(|t| t.id == id) {
+        return Err(not_found());
+    }
+    let blocks = templates::page_blocks(&id)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (kind, text, props))| Block { id: format!("tp{i}"), pos: i as f64, kind, text, props, ..Default::default() })
+        .collect();
+    Ok(Json(blocks))
+}
+
 pub async fn templates(_a: Auth) -> R<Vec<Template>> {
     Ok(Json(templates::list()))
 }

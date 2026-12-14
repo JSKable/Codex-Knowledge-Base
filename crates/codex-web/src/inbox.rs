@@ -91,7 +91,7 @@ pub fn Inbox() -> impl IntoView {
             </div>
             <div class="card list-card inbox-list">
                 {move || match list.get() {
-                    None => view! { <div class="skeleton"></div><div class="skeleton"></div> }.into_any(),
+                    None => view! { <Skeleton kind="list" rows=6/> }.into_any(),
                     Some(l) => {
                         let f = filter.get();
                         let shown: Vec<Notification> = l.into_iter().filter(|n| matches(&f, n)).collect();

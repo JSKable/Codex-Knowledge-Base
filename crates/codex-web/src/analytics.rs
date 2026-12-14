@@ -16,7 +16,7 @@ pub fn PageStatsPanel(page_id: String, on_close: Callback<()>) -> impl IntoView 
     view! {
         <div class="panel-head"><h3>"Page analytics"</h3><div class="grow"></div><button class="icon-btn" on:click=move |_| on_close.run(())><Icon name="x"/></button></div>
         {move || match stats.get() {
-            None => view! { <div class="skeleton"></div> }.into_any(),
+            None => view! { <Skeleton kind="cards"/> }.into_any(),
             Some(s) => view! {
                 <div class="kpis small">
                     <Kpi label="Views" value=s.views/>
@@ -66,7 +66,7 @@ pub fn OrgAnalytics() -> impl IntoView {
                 return view! { <div class="empty">{e}</div> }.into_any();
             } else {
                 match stats.get() {
-                    None => view! { <div class="skeleton"></div><div class="skeleton"></div> }.into_any(),
+                    None => view! { <Skeleton kind="cards"/> }.into_any(),
                     Some(s) => {
                         let active_pct = if s.users > 0 { s.active_7d * 100 / s.users } else { 0 };
                         view! {

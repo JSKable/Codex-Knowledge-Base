@@ -72,9 +72,29 @@ jobs:
       - uses: jetli/trunk-action@v0.5.0
         with:
           version: latest
+      # Auto-updates: with the TAURI_UPDATER_PUBKEY repository variable and the
+      # TAURI_SIGNING_PRIVATE_KEY secret set, the apps get the public key, the update files
+      # are signed, and latest.json (the update feed) is attached to the release.
+      # Without them the apps build as before, with no updater.
+      - name: Updater settings
+        shell: bash
+        env:
+          PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ -n "$PUBKEY" ] && [ "$HAS_KEY" = true ]; then
+            f=crates/codex-desktop/tauri.conf.json
+            jq --arg k "$PUBKEY" '.plugins.updater.pubkey = $k | .bundle.createUpdaterArtifacts = true' "$f" > "$f.new"
+            mv "$f.new" "$f"
+            echo "Updater enabled"
+          else
+            echo "::notice::Auto-updates are off: set the TAURI_UPDATER_PUBKEY variable and TAURI_SIGNING_PRIVATE_KEY secret to turn them on."
+          fi
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: crates/codex-desktop
           tagName: ${{ env.TAG }}

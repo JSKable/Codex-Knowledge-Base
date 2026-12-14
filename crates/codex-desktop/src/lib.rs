@@ -6,11 +6,26 @@
 use std::{net::SocketAddr, path::PathBuf};
 use tauri::Manager;
 
+#[cfg(desktop)]
+mod updates;
+
 struct LocalServer(SocketAddr);
 
 #[tauri::command]
 fn server_url(state: tauri::State<'_, LocalServer>) -> String {
     format!("http://{}", state.0)
+}
+
+/// Settings → "Check for updates".
+#[tauri::command]
+async fn check_for_updates(app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(desktop)]
+    return updates::check(&app).await;
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok("Updates for this app come from your app store.".into())
+    }
 }
 
 fn free_port() -> u16 {
@@ -47,9 +62,11 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let addr = start_server(dir);
             app.manage(LocalServer(addr));
+            #[cfg(desktop)]
+            updates::init(app)?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![server_url])
+        .invoke_handler(tauri::generate_handler![server_url, check_for_updates])
         .run(tauri::generate_context!())
         .expect("error while running Codex");
 }

@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "codex-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "codex-desktop"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "codex-server",
  "serde",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "codex-server"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "argon2",
  "axum",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "codex-web"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "codex-core",
  "console_error_panic_hook",

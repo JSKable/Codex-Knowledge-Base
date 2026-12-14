@@ -119,6 +119,8 @@ For a single self-contained binary with the client baked in, build with
 | `CODEX_AI_MODEL` | built-in default | Override the Claude model |
 | `CODEX_TRUST_PROXY` | unset | Trust `X-Forwarded-For` (needed for the IP allowlist behind a proxy) |
 | `CODEX_NO_SEED` | unset | Skip the demo workspace |
+| `CODEX_SMTP_URL` | unset | SMTP server for notification emails and daily digests, e.g. `smtps://user:pass@smtp.example.com` |
+| `CODEX_MAIL_FROM` | `Codex <codex@localhost>` | Sender address for those emails |
 | `CODEX_BACKUP_HOURS` | `24` | Hours between automatic database snapshots; `0` turns them off |
 | `CODEX_BACKUP_KEEP` | `14` | How many snapshots to keep |
 | `CODEX_NOTION_API_URL` | `https://api.notion.com/v1` | Notion API base for the Notion importer (for a proxy or a test mock) |

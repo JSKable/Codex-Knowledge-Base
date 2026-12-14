@@ -8,6 +8,11 @@ use serde_json::json;
 use wasm_bindgen::JsCast;
 
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "🎉", "😂", "👀", "✅"];
+/// The full reaction picker, after the quick row.
+const MORE_REACTIONS: [&str; 24] = [
+    "🙏", "🔥", "💯", "🚀", "👏", "🙌", "🤔", "😮", "😢", "😅", "🤝", "💡",
+    "⚠️", "❌", "⭐", "📌", "🐛", "🛠️", "📈", "🧪", "☕", "🎯", "👋", "💬",
+];
 
 #[component]
 pub fn CommentsPanel(
@@ -24,10 +29,8 @@ pub fn CommentsPanel(
     let list = RwSignal::new(None::<Vec<Comment>>);
     let filter = RwSignal::new("open".to_string());
     let focus = RwSignal::new(focus);
-    let local_rev = RwSignal::new(0u32);
     Effect::new(move |_| {
         rev.track();
-        local_rev.track();
         let id = pid.get_value();
         leptos::task::spawn_local(async move {
             if let Ok(v) = api::get::<Vec<Comment>>(&format!("/api/pages/{id}/comments")).await {
@@ -37,7 +40,8 @@ pub fn CommentsPanel(
     });
     // after a change: refresh ourselves and tell everyone else in the room
     let changed = Callback::new(move |_: ()| {
-        local_rev.update(|r| *r += 1);
+        // the page refreshes its highlights from `rev` (the server doesn't echo our own changes)
+        rev.update(|r| *r += 1);
         room.live.send(&WsMsg::CommentsChanged { from: String::new() });
     });
     Effect::new(move |_| {
@@ -139,23 +143,38 @@ fn Thread(top: Comment, replies: Vec<Comment>, page_id: String, can_comment: boo
     let replying = RwSignal::new(false);
     let tid = top.id.clone();
     let resolved = top.resolved;
-    let toggle_resolve = {
+    let set_resolved = {
         let id = top.id.clone();
-        move |_| {
+        move |value: bool| {
             let id = id.clone();
             spawn(async move {
-                let _: Comment = api::put(&format!("/api/comments/{id}"), &json!({ "resolved": !resolved })).await?;
+                let _: Comment = api::put(&format!("/api/comments/{id}"), &json!({ "resolved": value })).await?;
                 changed.run(());
+                if value {
+                    // a few seconds to take it back
+                    ctx().toast_action("ok", "Thread resolved", "Undo", Callback::new(move |_| {
+                        let id = id.clone();
+                        spawn(async move {
+                            let _: Comment = api::put(&format!("/api/comments/{id}"), &json!({ "resolved": false })).await?;
+                            changed.run(());
+                            Ok(())
+                        });
+                    }));
+                }
                 Ok(())
             });
         }
     };
+    let toggle_resolve = { let f = set_resolved.clone(); move |_| f(!resolved) };
     let block = top.block_id.clone();
     view! {
         <div class="thread" class:resolved=resolved class:focused=move || focus.get().as_deref() == Some(tid.as_str())>
             {(!top.quote.is_empty()).then(|| {
                 let b = block.clone();
                 view! { <blockquote class="quote clickable" title="Jump to text" on:click=move |_| { if let Some(b) = &b { scroll_to_block(b); } }>{top.quote.clone()}</blockquote> }
+            })}
+            {(resolved && !top.resolved_by_name.is_empty()).then(|| view! {
+                <div class="resolved-by muted xs"><Icon name="check" size=12/>{format!(" Resolved by {} · {}", top.resolved_by_name, ago(top.resolved_at))}</div>
             })}
             <CommentItem cm=top.clone() can_comment=can_comment changed=changed/>
             {replies.into_iter().map(|r| view! { <div class="reply"><CommentItem cm=r can_comment=can_comment changed=changed/></div> }).collect_view()}
@@ -297,7 +316,10 @@ fn CommentItem(cm: Comment, can_comment: bool, changed: Callback<()>) -> impl In
                         <button class="reaction add" title="Add reaction" on:click=move |_| picker.update(|p| *p = !*p)><Icon name="smile" size=12/></button>
                         <Show when=move || picker.get()>
                             <div class="emoji-picker">
-                                {QUICK_REACTIONS.iter().map(|e| view! { <button on:click=move |_| react(e.to_string())>{*e}</button> }).collect_view()}
+                                {QUICK_REACTIONS.iter().map(|e| view! { <button aria-label=format!("React {e}") on:click=move |_| react(e.to_string())>{*e}</button> }).collect_view()}
+                                <div class="emoji-more">
+                                    {MORE_REACTIONS.iter().map(|e| view! { <button aria-label=format!("React {e}") on:click=move |_| react(e.to_string())>{*e}</button> }).collect_view()}
+                                </div>
                             </div>
                         </Show>
                     </div>

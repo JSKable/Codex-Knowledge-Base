@@ -113,6 +113,7 @@ pub fn Settings() -> impl IntoView {
                     }).collect_view()}
                 </div>
             </div>
+            <NotificationPrefs/>
             <div class="card">
                 <h3>"Server"</h3>
                 <p class="muted sm">{if native { "The desktop/mobile app includes a private built-in server. Point it at your team's hosted Codex to collaborate." } else { "This web app talks to the server it was loaded from. You can point it at another Codex server." }}</p>
@@ -143,6 +144,59 @@ pub fn Settings() -> impl IntoView {
                             <Icon name="refresh" size=14/>{move || if checking.get() { "Checking…" } else { "Check for updates" }}
                         </button>
                     </div>
+                }
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn NotificationPrefs() -> impl IntoView {
+    let prefs = RwSignal::new(None::<NotificationSettings>);
+    leptos::task::spawn_local(async move {
+        if let Ok(p) = api::get::<NotificationSettings>("/api/me/notifications").await {
+            prefs.set(Some(p));
+        }
+    });
+    let save = move |p: NotificationSettings| {
+        prefs.set(Some(p.clone()));
+        spawn(async move {
+            let saved: NotificationSettings = api::put("/api/me/notifications", &p).await?;
+            prefs.set(Some(saved));
+            ctx().ok("Notification settings saved");
+            Ok(())
+        });
+    };
+    view! {
+        <div class="card" id="notifications">
+            <h3>"Notifications"</h3>
+            <p class="muted sm">"You're always notified in Codex (the bell and your Inbox). Choose what also comes by email. To follow a page, use Watch in its … menu; starring or commenting on a page follows it too."</p>
+            {move || prefs.get().map(|p| {
+                let (p1, p2) = (p.clone(), p.clone());
+                view! {
+                    {(!p.email_available).then(|| view! {
+                        <div class="callout info sm"><span>"✉️"</span><div>"This server isn't set up to send email yet, so these take effect once an admin configures it (CODEX_SMTP_URL)."</div></div>
+                    })}
+                    <label class="row gap check-row">
+                        <input type="checkbox" prop:checked=p.email_mentions on:change=move |ev| {
+                            let mut n = p1.clone();
+                            n.email_mentions = event_target_checked(&ev);
+                            save(n);
+                        }/>
+                        <span>"Email me right away about mentions, replies, follow-ups assigned to me and access requests"</span>
+                    </label>
+                    <label class="row gap">
+                        <span class="grow">"Daily email digest of unread notifications"</span>
+                        <select class="input sm" prop:value=p.digest.clone() on:change=move |ev| {
+                            let mut n = p2.clone();
+                            n.digest = event_target_value(&ev);
+                            save(n);
+                        }>
+                            <option value="off">"Off"</option>
+                            <option value="daily">"Daily"</option>
+                        </select>
+                    </label>
+                    <div class="muted xs">{format!("Emails go to {}", p.email)}</div>
                 }
             })}
         </div>

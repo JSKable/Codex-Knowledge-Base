@@ -153,6 +153,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_idx USING fts5(page_id UNINDEXED, sour
 pub fn open(path: &std::path::Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(conn)
 }
@@ -170,4 +171,34 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) {
 
 pub fn json_col<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
     serde_json::from_str(&s).unwrap_or_default()
+}
+
+/// Tables and columns added after the first release: created when missing, so existing
+/// databases upgrade in place.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS watches (
+           page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           PRIMARY KEY (page_id, user_id));
+         CREATE TABLE IF NOT EXISTS access_requests (
+           id TEXT PRIMARY KEY, page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           message TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending');
+         CREATE TABLE IF NOT EXISTS user_prefs (
+           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+           digest TEXT NOT NULL DEFAULT 'off', email_mentions INTEGER NOT NULL DEFAULT 0, last_digest_at INTEGER NOT NULL DEFAULT 0);",
+    )?;
+    let add_column = |table: &str, column: &str, def: &str| -> rusqlite::Result<()> {
+        let exists: bool = conn
+            .prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1"))?
+            .exists([column])?;
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"))?;
+        }
+        Ok(())
+    };
+    add_column("comments", "resolved_by", "TEXT")?;
+    add_column("comments", "resolved_at", "INTEGER NOT NULL DEFAULT 0")?;
+    Ok(())
 }

@@ -658,6 +658,14 @@ pub fn notify(conn: &Connection, user_id: &str, kind: &str, title: &str, body: &
         "INSERT INTO notifications(id,user_id,kind,title,body,link,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![db::uid(), user_id, kind, title, body, link, db::now()],
     );
+    crate::mail::on_notification(conn, user_id, kind, title, body, link);
+}
+
+/// People following a page: those who starred it or chose Watch (including by commenting).
+pub fn watchers(conn: &Connection, page_id: &str) -> Vec<String> {
+    conn.prepare("SELECT user_id FROM stars WHERE page_id=?1 UNION SELECT user_id FROM watches WHERE page_id=?1")
+        .and_then(|mut s| s.query_map([page_id], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()))
+        .unwrap_or_default()
 }
 
 /// Find @handle mentions in plain text or mention chips.

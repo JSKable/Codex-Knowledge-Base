@@ -1246,3 +1246,29 @@ mark[data-color="red"], .bc-red_background { background: rgba(212, 76, 71, 0.16)
 .shortcut-grid h3 { font-size: 13px; margin: 10px 0 6px; color: var(--text-2); }
 .shortcut { display: flex; align-items: center; gap: 12px; padding: 5px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 .shortcut kbd { margin-left: 0; white-space: nowrap; }
+
+/* ---------------------------------------------------------------- collaboration */
+.presence-stack { display: flex; align-items: center; }
+.presence-btn { background: none; border: 0; padding: 0; margin-left: -6px; border-radius: 50%; cursor: pointer; box-shadow: 0 0 0 2px var(--bg); }
+.presence-btn:first-child { margin-left: 0; }
+.presence-btn.followed { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--ring); }
+.presence-more { margin-left: 4px; font-size: 11px; font-weight: 650; color: var(--text-2); background: var(--surface-3); border-radius: 999px; padding: 3px 7px; }
+.follow-chip { cursor: pointer; border: 0; background: var(--accent-soft); color: var(--accent-text); font: inherit; font-size: 12px; font-weight: 600; }
+mark.comment-hl { background: rgba(245, 158, 11, 0.22); color: inherit; border-bottom: 2px solid var(--warn); border-radius: 2px; cursor: pointer; padding: 0; }
+mark.comment-hl:hover { background: rgba(245, 158, 11, 0.38); }
+.comment-bubble { position: absolute; right: -34px; top: 4px; background: var(--surface-2); border: 1px solid var(--border-2); border-radius: 8px;
+  font-size: 12px; padding: 1px 5px; cursor: pointer; line-height: 1.4; }
+.comment-bubble:hover { border-color: var(--warn); }
+.emoji-picker { max-width: 248px; }
+.emoji-more { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; border-top: 1px solid var(--border); margin-top: 4px; padding-top: 4px; width: 100%; }
+.resolved-by { display: flex; align-items: center; gap: 4px; margin-bottom: 6px; color: var(--ok); }
+.toast { display: flex; align-items: center; gap: 12px; }
+.toast-action { background: none; border: 0; color: var(--accent-text); font: inherit; font-weight: 700; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
+.toast-action:hover { background: var(--hover); }
+.count-pill { margin-left: 6px; background: var(--accent); color: #fff; font-size: 11px; border-radius: 999px; padding: 0 6px; }
+.request-access { text-align: center; display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
+.request-access .empty-icon { font-size: 40px; }
+.request-access .row { justify-content: center; }
+.request-row { align-items: flex-start; }
+.check-row { align-items: flex-start; }
+.check-row input { margin-top: 3px; }

@@ -185,6 +185,8 @@ pub struct PageUpdate {
     view: Option<String>,
     width: Option<String>,
     cover: Option<String>,
+    /// A database's saved views, stored as the client sends them.
+    db_views: Option<Value>,
 }
 
 pub async fn update_meta(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(u): Json<PageUpdate>) -> R<PageMeta> {
@@ -221,6 +223,13 @@ pub async fn update_meta(State(st): State<S>, a: Auth, Path(id): Path<String>, J
     }
     if let Some(v) = &u.view {
         conn.execute("UPDATE pages SET props=json_set(props,'$.view',?2) WHERE id=?1", params![id, v])?;
+    }
+    if let Some(v) = &u.db_views {
+        let s = v.to_string();
+        if !v.is_array() || s.len() > 64 * 1024 {
+            return Err(bad("Views must be a list, at most 64 KB"));
+        }
+        conn.execute("UPDATE pages SET props=json_set(props,'$.db_views',json(?2)) WHERE id=?1", params![id, s])?;
     }
     if let Some(w) = &u.width {
         if !["narrow", "normal", "full"].contains(&w.as_str()) {

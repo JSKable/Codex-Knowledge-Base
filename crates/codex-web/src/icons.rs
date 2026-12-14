@@ -49,6 +49,8 @@ fn path(name: &str) -> &'static str {
         "frame" => r#"<path d="M22 6H2M22 18H2M6 2v20M18 2v20"/>"#,
         "upload" => r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>"#,
         "at" => r#"<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>"#,
+        "calendar" => r#"<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>"#,
+        "timeline" => r#"<path d="M3 6h10M7 12h12M5 18h8"/><circle cx="16" cy="6" r="1.5"/><circle cx="4" cy="12" r="1.5"/><circle cx="16" cy="18" r="1.5"/>"#,
         "download" => r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>"#,
         "table" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>"#,
         "columns" => r#"<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>"#,

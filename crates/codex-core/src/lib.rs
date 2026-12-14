@@ -371,6 +371,9 @@ pub struct DbData {
     /// Property a board groups by when it opens (empty: the first select).
     #[serde(default)]
     pub default_group: String,
+    /// Saved views (filters, sorts, grouping, column widths…), as the client stores them.
+    #[serde(default)]
+    pub views: Value,
 }
 
 // ---------------------------------------------------------------- media

@@ -72,8 +72,47 @@ pub fn fmt_ago(now_ms: i64, at_ms: i64) -> String {
     }
 }
 
+/// Case-insensitive search that returns byte offsets into `hay` itself (start, end).
+///
+/// Searching `hay.to_lowercase()` and slicing `hay` with the result is wrong: lowercasing
+/// changes the byte length of some characters (e.g. 'İ' → "i̇"), so the offsets drift and
+/// slicing can panic. This maps every byte of the lowered text back to the original.
+pub fn find_ignore_case(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    let mut lowered = String::with_capacity(hay.len());
+    let mut back = Vec::with_capacity(hay.len() + 1);
+    for (i, c) in hay.char_indices() {
+        for lc in c.to_lowercase() {
+            lowered.push(lc);
+            back.extend(std::iter::repeat_n(i, lc.len_utf8()));
+        }
+    }
+    back.push(hay.len());
+    let needle = needle.to_lowercase();
+    let at = lowered.find(&needle)?;
+    let start = back[at];
+    // end: the original char boundary after the last matched lowered byte
+    let end = if needle.is_empty() {
+        start
+    } else {
+        let last = back[at + needle.len() - 1];
+        last + hay[last..].chars().next().map(char::len_utf8).unwrap_or(0)
+    };
+    Some((start, end))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn find_ignore_case_maps_back_to_original_offsets() {
+        let hay = "İİ Deploy";
+        let (a, b) = find_ignore_case(hay, "deploy").unwrap();
+        assert_eq!(&hay[a..b], "Deploy");
+        assert_eq!(find_ignore_case("abc", "x"), None);
+        let (a, b) = find_ignore_case("xİy", "i̇").unwrap();
+        assert_eq!(&"xİy"[a..b], "İ");
+    }
+
     use super::*;
     #[test]
     fn strips() {

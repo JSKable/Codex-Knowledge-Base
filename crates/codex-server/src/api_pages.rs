@@ -877,7 +877,7 @@ pub async fn public_page(State(st): State<S>, Path(token): Path<String>, Query(q
         return Err(forbidden("This link has expired"));
     }
     let id = match q.page {
-        Some(p) if children && ancestors(&conn, &p).contains(&root) => p,
+        Some(p) if children && ancestors(&conn, &p).contains(&root) && !restricted_below(&conn, &p, &root) => p,
         Some(_) => return Err(forbidden("Not part of this share")),
         None => root.clone(),
     };
@@ -891,6 +891,7 @@ pub async fn public_page(State(st): State<S>, Path(token): Path<String>, Query(q
         conn.prepare(&format!("SELECT {PAGE_COLS} FROM pages WHERE parent_id=?1 AND archived=0 ORDER BY pos"))?
             .query_map([&id], page_row)?
             .filter_map(|x| x.ok())
+            .filter(|p| !restricted_below(&conn, &p.id, &root))
             .collect()
     } else {
         vec![]
@@ -899,6 +900,16 @@ pub async fn public_page(State(st): State<S>, Path(token): Path<String>, Query(q
     let dbdata = if meta.kind == "database" { Some(api_db::load_db(&conn, &id, false)?) } else { None };
     let org = st.settings().org_name;
     Ok(Json(json!({ "meta": meta, "blocks": blocks, "children": kids, "elements": elements, "db": dbdata, "org": org, "root": root })))
+}
+
+/// Whether `page`, or any page between it and the shared `root`, has its own restrictions.
+/// A public link shares the root as its creator chose; a page under it that someone later
+/// restricted must stay private.
+fn restricted_below(conn: &Connection, page: &str, root: &str) -> bool {
+    ancestors(conn, page)
+        .iter()
+        .take_while(|id| id.as_str() != root)
+        .any(|id| conn.query_row("SELECT 1 FROM page_restrictions WHERE page_id=?1 LIMIT 1", [id], |_| Ok(())).is_ok())
 }
 
 #[derive(Deserialize)]

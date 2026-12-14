@@ -1,6 +1,10 @@
 // 200 concurrent whiteboard collaborators: each moves its cursor at 10 Hz and edits a sticky
 // every 2 s. Measures connect success and end-to-end latency of element edits to all peers.
+//   node tests/e2e/load.js [clients=200] [seconds=20]
+// Fails unless every client connects and stays connected, and edits reach peers fast
+// enough (p99 under MAX_P99_MS, default 1000).
 const N = +(process.argv[2] || 200), SECS = +(process.argv[3] || 20);
+const MAX_P99 = +(process.env.MAX_P99_MS || 1000);
 const B = 'http://127.0.0.1:8099';
 (async () => {
   const login = await (await fetch(B + '/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'ada@example.com', password: 'supersecret1' }) })).json();
@@ -47,5 +51,12 @@ const B = 'http://127.0.0.1:8099';
   const still = socks.filter(s => s.readyState === 1).length;
   console.log(`still connected: ${still}/${N}`);
   socks.forEach(s => s.close());
-  setTimeout(() => process.exit(0), 500);
+  const p99 = lat.length ? lat[Math.floor(lat.length * 0.99)] : Infinity;
+  const problems = [];
+  if (open < N) problems.push(`only ${open}/${N} clients connected`);
+  if (still < N) problems.push(`${N - still} clients dropped`);
+  if (!(p99 <= MAX_P99)) problems.push(`p99 edit latency ${p99.toFixed?.(0)}ms is over ${MAX_P99}ms`);
+  if (problems.length) console.error('FAILED: ' + problems.join('; '));
+  else console.log('load: passed');
+  setTimeout(() => process.exit(problems.length ? 1 : 0), 500);
 })();

@@ -12,3 +12,4 @@ crates/codex-desktop/gen
 *.keystore
 *.p12
 keystore.properties
+node_modules

@@ -863,6 +863,11 @@ pub enum WsMsg {
     El { #[serde(default)] from: String, el: WbElement },
     ElDel { #[serde(default)] from: String, id: String },
     Burst { #[serde(default)] from: String, emoji: String, x: f64, y: f64 },
+    /// Whiteboard laser pointer position (world coordinates).
+    Laser { #[serde(default)] from: String, x: f64, y: f64 },
+    /// The visible area of a whiteboard (world coordinates), so others can follow along.
+    /// `present` asks everyone to follow this person.
+    View { #[serde(default)] from: String, x: f64, y: f64, w: f64, h: f64, #[serde(default)] present: bool },
     DbChanged { #[serde(default)] from: String },
     CommentsChanged { #[serde(default)] from: String },
     Reload { #[serde(default)] from: String },

@@ -101,7 +101,13 @@ pub fn load_db(conn: &Connection, db_id: &str, show_restricted: bool) -> Result<
     let default_group: String = conn
         .query_row("SELECT COALESCE(json_extract(props,'$.group'),'') FROM pages WHERE id=?1", [db_id], |r| r.get(0))
         .unwrap_or_default();
-    Ok(DbData { props, rows, titles, default_view, default_group })
+    let views: Value = conn
+        .query_row("SELECT json_extract(props,'$.db_views') FROM pages WHERE id=?1", [db_id], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    Ok(DbData { props, rows, titles, default_view, default_group, views })
 }
 
 fn ensure_db(conn: &Connection, id: &str) -> Result<(), AppError> {
@@ -423,21 +429,30 @@ pub async fn delete_row(State(st): State<S>, a: Auth, Path((id, rid)): Path<(Str
     let conn = st.db();
     require_edit(&conn, &a.user, &id)?;
     let row = load_row(&conn, &rid)?;
-    for p in load_props(&conn, &id).iter().filter(|p| p.kind == "relation") {
-        let reverse = p.options["reverse"].as_str().unwrap_or_default();
-        if let Some(Value::Array(ids)) = row.values.get(&p.id) {
-            for t in ids.iter().filter_map(|x| x.as_str()) {
-                sync_reverse(&conn, t, reverse, &rid, false)?;
-            }
-        }
-        if let Some(t) = p.options["target"].as_str() {
-            realtime::publish(&st, t, WsMsg::DbChanged { from: String::new() });
-        }
+    if row.db_id != id {
+        return Err(not_found());
     }
-    conn.execute("DELETE FROM db_rows WHERE id=?1", [&rid])?;
+    remove_row(&st, &conn, &id, &row)?;
     search::reindex(&conn, &id);
     realtime::publish(&st, &id, WsMsg::DbChanged { from: String::new() });
     ok()
+}
+
+/// Delete a row and take it out of every related row's relation.
+fn remove_row(st: &S, conn: &Connection, db_id: &str, row: &DbRow) -> Result<(), AppError> {
+    for p in load_props(conn, db_id).iter().filter(|p| p.kind == "relation") {
+        let reverse = p.options["reverse"].as_str().unwrap_or_default();
+        if let Some(Value::Array(ids)) = row.values.get(&p.id) {
+            for t in ids.iter().filter_map(|x| x.as_str()) {
+                sync_reverse(conn, t, reverse, &row.id, false)?;
+            }
+        }
+        if let Some(t) = p.options["target"].as_str() {
+            realtime::publish(st, t, WsMsg::DbChanged { from: String::new() });
+        }
+    }
+    conn.execute("DELETE FROM db_rows WHERE id=?1", [&row.id])?;
+    Ok(())
 }
 
 pub async fn summarize_row(State(st): State<S>, a: Auth, Path((id, rid)): Path<(String, String)>) -> R<DbRow> {
@@ -446,6 +461,9 @@ pub async fn summarize_row(State(st): State<S>, a: Auth, Path((id, rid)): Path<(
     }
     let conn = st.db();
     require_edit(&conn, &a.user, &id)?;
+    if load_row(&conn, &rid)?.db_id != id {
+        return Err(not_found());
+    }
     refresh_summaries(&st, &conn, &rid);
     realtime::publish(&st, &id, WsMsg::DbChanged { from: String::new() });
     Ok(Json(load_row(&conn, &rid)?))
@@ -546,4 +564,111 @@ pub async fn v1_rows(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<
         })
         .collect();
     Ok(Json(json!({"database_id": id, "results": rows})))
+}
+
+#[derive(Deserialize)]
+pub struct BulkReq {
+    ids: Vec<String>,
+    #[serde(default)]
+    values: Map<String, Value>,
+    #[serde(default)]
+    delete: bool,
+}
+
+/// Change or delete many rows at once (the table's selection bar).
+pub async fn bulk_rows(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(r): Json<BulkReq>) -> R<Value> {
+    let conn = st.db();
+    require_edit(&conn, &a.user, &id)?;
+    if r.ids.len() > 2000 {
+        return Err(bad("Select at most 2,000 rows at a time"));
+    }
+    let mut n = 0;
+    for rid in &r.ids {
+        let Ok(row) = load_row(&conn, rid) else { continue };
+        if row.db_id != id {
+            continue;
+        }
+        if r.delete {
+            remove_row(&st, &conn, &id, &row)?;
+        } else {
+            apply_values(&st, &conn, rid, r.values.clone())?;
+        }
+        n += 1;
+    }
+    touch_page(&conn, &id, &a.user.id);
+    search::reindex(&conn, &id);
+    realtime::publish(&st, &id, WsMsg::DbChanged { from: String::new() });
+    Ok(Json(json!({ "changed": n })))
+}
+
+#[derive(Deserialize)]
+pub struct CsvReq {
+    csv: String,
+}
+
+/// Import rows from CSV. Columns match existing properties by name (any case); new
+/// columns become properties typed from their values (number, date, select…).
+pub async fn import_csv(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(r): Json<CsvReq>) -> R<Value> {
+    let conn = st.db();
+    require_edit(&conn, &a.user, &id)?;
+    ensure_db(&conn, &id)?;
+    let table = crate::import::notion::parse_csv(&r.csv);
+    let Some((header, body)) = table.split_first() else { return Err(bad("The file is empty")) };
+    if body.len() > 5000 {
+        return Err(bad("Import at most 5,000 rows at a time"));
+    }
+    let mut props = load_props(&conn, &id);
+    let mut max: f64 = conn.query_row("SELECT COALESCE(MAX(pos),0) FROM db_props WHERE db_id=?1", [&id], |r| r.get(0))?;
+    let mut created = 0;
+    // column index -> property
+    let mut cols: Vec<Option<DbProp>> = vec![];
+    for (i, name) in header.iter().enumerate() {
+        let name = name.trim();
+        if name.is_empty() {
+            cols.push(None);
+            continue;
+        }
+        if let Some(p) = props.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+            cols.push(Some(p.clone()));
+            continue;
+        }
+        let values: Vec<&str> = body.iter().filter_map(|row| row.get(i).map(|s| s.as_str())).collect();
+        let (kind, options) = crate::import::infer_column(&values);
+        max += 1024.0;
+        let pid = db::uid();
+        conn.execute(
+            "INSERT INTO db_props(id,db_id,name,kind,options,pos) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![pid, id, name, kind, options.to_string(), max],
+        )?;
+        created += 1;
+        let p = DbProp { id: pid, name: name.to_string(), kind, options, ..Default::default() };
+        props.push(p.clone());
+        cols.push(Some(p));
+    }
+    let mut rows = 0;
+    for line in body {
+        let mut values = Map::new();
+        for (i, raw) in line.iter().enumerate() {
+            let Some(Some(p)) = cols.get(i) else { continue };
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let v = match p.kind.as_str() {
+                "title" | "text" | "url" | "select" => json!(raw.trim()),
+                "person" | "relation" | "ai_summary" => continue,
+                k => crate::import::cell_value(k, raw.trim()),
+            };
+            values.insert(p.id.clone(), v);
+        }
+        if values.is_empty() {
+            continue;
+        }
+        insert_row(&conn, &id, &values, &a.user.id)?;
+        rows += 1;
+    }
+    touch_page(&conn, &id, &a.user.id);
+    search::reindex(&conn, &id);
+    audit(&conn, &a.user.id, "db.import_csv", &id, &format!("{rows} rows"), &a.ip);
+    realtime::publish(&st, &id, WsMsg::DbChanged { from: String::new() });
+    Ok(Json(json!({ "rows": rows, "properties_created": created })))
 }

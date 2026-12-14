@@ -202,6 +202,8 @@ pub fn router(state: S) -> Router {
         .route("/api/db/{id}/props", post(dbx::add_prop))
         .route("/api/db/{id}/props/{pid}", put(dbx::update_prop).delete(dbx::delete_prop))
         .route("/api/db/{id}/rows", post(dbx::add_row))
+        .route("/api/db/{id}/rows/bulk", post(dbx::bulk_rows))
+        .route("/api/db/{id}/import-csv", post(dbx::import_csv))
         .route("/api/db/{id}/rows/{rid}", put(dbx::update_row).delete(dbx::delete_row))
         .route("/api/db/{id}/rows/{rid}/summarize", post(dbx::summarize_row))
         // public read API

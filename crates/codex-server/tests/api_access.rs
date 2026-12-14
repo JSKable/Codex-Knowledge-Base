@@ -529,3 +529,62 @@ async fn notification_settings_round_trip_and_say_if_email_is_off() {
     assert_eq!(s["digest"], "daily");
     assert_eq!(s["email_mentions"], true);
 }
+
+/// Rows are reached through their database: editing rights on one database must not
+/// reach rows of another (a row id from elsewhere in the URL).
+#[tokio::test]
+async fn rows_cannot_be_reached_through_another_database() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (bob, _) = app.user(&admin, "bob@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let mk_db = |title: &'static str| {
+        let app = &app;
+        let (admin, sp) = (admin.clone(), sp.clone());
+        async move {
+            let (_, v) = app.post("/api/pages", Some(&admin), json!({"space_id": sp, "parent_id": null, "title": title, "kind": "database"})).await;
+            v["id"].as_str().unwrap().to_string()
+        }
+    };
+    let secret_db = mk_db("Salaries").await;
+    let bobs_db = mk_db("Bob's tasks").await;
+    app.restrict(&admin, &secret_db, &[(&admin_id, true)]).await;
+    let (_, row) = app.post(&format!("/api/db/{secret_db}/rows"), Some(&admin), json!({"values": {}})).await;
+    let rid = row["id"].as_str().unwrap();
+    // bob can edit his own database, but not the restricted one
+    assert_eq!(app.call(Method::DELETE, &format!("/api/db/{bobs_db}/rows/{rid}"), Some(&bob), None).await.0, StatusCode::NOT_FOUND);
+    let (s, _) = app.post(&format!("/api/db/{bobs_db}/rows/{rid}/summarize"), Some(&bob), json!({})).await;
+    assert_ne!(s, StatusCode::OK);
+    assert_ne!(app.put(&format!("/api/db/{bobs_db}/rows/{rid}"), Some(&bob), json!({"values": {}})).await.0, StatusCode::OK);
+    let (_, v) = app.post(&format!("/api/db/{bobs_db}/rows/bulk"), Some(&bob), json!({"ids": [rid], "delete": true})).await;
+    assert_eq!(v["changed"], 0);
+    // the row is still there
+    let (_, data) = app.get(&format!("/api/db/{secret_db}"), Some(&admin)).await;
+    assert_eq!(data["rows"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn csv_import_matches_columns_and_types_new_ones() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let sp = app.space(&admin, "Eng").await;
+    let (_, v) = app.post("/api/pages", Some(&admin), json!({"space_id": sp, "parent_id": null, "title": "Tasks", "kind": "database"})).await;
+    let db = v["id"].as_str().unwrap().to_string();
+    let (_, before) = app.get(&format!("/api/db/{db}"), Some(&admin)).await;
+    let title_name = before["props"].as_array().unwrap().iter().find(|p| p["kind"] == "title").unwrap()["name"].as_str().unwrap().to_string();
+    let csv = format!("{title_name},Effort,Deadline,Phase\nShip it,3,2026-12-20,Doing\nTest it,5,2026-12-22,Done\nDocs,1,2026-12-24,Doing\n");
+    let (s, r) = app.post(&format!("/api/db/{db}/import-csv"), Some(&admin), json!({"csv": csv})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["rows"], 3);
+    assert_eq!(r["properties_created"], 3);
+    let (_, d) = app.get(&format!("/api/db/{db}"), Some(&admin)).await;
+    let kind = |name: &str| d["props"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["kind"].as_str().unwrap().to_string();
+    assert_eq!((kind("Effort"), kind("Deadline"), kind("Phase")), ("number".into(), "date".into(), "select".into()));
+    // a column whose name matches an existing property (any case) fills it instead
+    let (_, r) = app.post(&format!("/api/db/{db}/import-csv"), Some(&admin), json!({"csv": format!("{},EFFORT\nMore,8\n", title_name.to_uppercase())})).await;
+    assert_eq!((r["rows"].as_i64(), r["properties_created"].as_i64()), (Some(1), Some(0)));
+    // saved views round-trip
+    let views = json!([{"id": "v1", "name": "Doing", "kind": "table", "filters": [{"prop": "x", "op": "is", "value": "Doing"}]}]);
+    assert_eq!(app.put(&format!("/api/pages/{db}"), Some(&admin), json!({"db_views": views})).await.0, StatusCode::OK);
+    assert_eq!(app.get(&format!("/api/db/{db}"), Some(&admin)).await.1["views"], views);
+}

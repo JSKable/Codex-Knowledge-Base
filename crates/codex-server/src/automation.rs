@@ -211,7 +211,8 @@ pub fn parse_text(conn: &Connection, text: &str) -> Rule {
     let t = text.trim();
     let l = t.to_lowercase();
     let quoted = |after: &str| -> Option<String> {
-        let idx = l.find(after)? + after.len();
+        // offsets must come from `t` itself: `l` (lowercased) can have different byte lengths
+        let (_, idx) = codex_core::text::find_ignore_case(t, after)?;
         let rest = t[idx..].trim_start();
         let rest = rest.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
         if let Some(q) = rest.strip_prefix(['"', '\'', '“', '‘']) {
@@ -426,4 +427,14 @@ pub async fn runs(State(st): State<S>, a: Auth) -> R<Vec<RuleRun>> {
         .flatten()
         .collect();
     Ok(Json(rows))
+}
+
+#[cfg(test)]
+mod unicode_tests {
+    #[test]
+    fn parse_text_survives_text_whose_lowercase_changes_length() {
+        let conn = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        let r = super::parse_text(&conn, "When an İİİİ page is titled \"İncident review\", notify the owner");
+        assert_eq!(r.conditions.iter().find(|c| c.field == "title_contains").map(|c| c.value.as_str()), Some("İncident review"));
+    }
 }

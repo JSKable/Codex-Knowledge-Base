@@ -196,11 +196,10 @@ fn fts_query(q: &str) -> String {
         .join(" OR ")
 }
 
-fn snippet_for(body: &str, q: &str) -> String {
+pub fn snippet_for(body: &str, q: &str) -> String {
     let terms: Vec<String> = tokens(q).into_iter().filter(|w| !is_stopword(w)).collect();
-    let lower = body.to_lowercase();
-    let idx = terms.iter().filter_map(|t| lower.find(t.as_str())).min().unwrap_or(0);
-    let start = lower[..idx].char_indices().rev().nth(60).map(|(i, _)| i).unwrap_or(0);
+    let idx = terms.iter().filter_map(|t| codex_core::text::find_ignore_case(body, t).map(|m| m.0)).min().unwrap_or(0);
+    let start = body[..idx].char_indices().rev().nth(60).map(|(i, _)| i).unwrap_or(0);
     let snippet: String = body[start..].chars().take(200).collect();
     let snippet = snippet.replace('\n', " · ");
     if start > 0 {
@@ -303,4 +302,25 @@ pub async fn search(State(st): State<S>, a: Auth, Query(q): Query<SearchQ>) -> R
         run_search(&conn, &a.user, &q.q, q.space.as_deref().filter(|s| !s.is_empty()), label.as_deref(), q.kind.as_deref().filter(|s| !s.is_empty()), 40)
     };
     Ok(Json(hits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snippet_for;
+
+    #[test]
+    fn snippet_survives_text_whose_lowercase_changes_length() {
+        // 'İ' lowercases to two chars (3 bytes vs 2), so byte offsets in the lowercased
+        // text no longer line up with the original.
+        let body = format!("{}deploy runbook", "İ".repeat(80));
+        let s = snippet_for(&body, "runbook");
+        assert!(s.contains("runbook"), "{s}");
+    }
+
+    #[test]
+    fn snippet_starts_near_the_match() {
+        let body = format!("{} needle here", "word ".repeat(100));
+        let s = snippet_for(&body, "needle");
+        assert!(s.starts_with('…') && s.contains("needle here"), "{s}");
+    }
 }

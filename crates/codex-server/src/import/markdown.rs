@@ -51,12 +51,14 @@ pub fn parse(md: &str, resolve: Resolver) -> Vec<ImportBlock> {
             flush(&mut para, &mut out);
             let fence = &t[..3];
             let lang = t[3..].trim().to_string();
-            let indent = raw.len() - raw.trim_start().len();
+            // remove the fence's indentation from each line, counted in characters so a
+            // multi-byte space never gets cut in half
+            let indent = raw.chars().take_while(|c| c.is_whitespace()).count();
             let mut code = vec![];
             while i < lines.len() && !lines[i].trim().starts_with(fence) {
                 let l = lines[i];
-                let strip = l.len() - l.trim_start().len();
-                code.push(&l[strip.min(indent)..]);
+                let skip: usize = l.chars().take(indent).take_while(|c| c.is_whitespace()).map(char::len_utf8).sum();
+                code.push(&l[skip..]);
                 i += 1;
             }
             i += 1; // closing fence
@@ -449,6 +451,16 @@ pub fn inline(s: &str, resolve: Resolver) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn fenced_code_with_unicode_indentation_does_not_panic() {
+        // the fence is indented with two ASCII spaces (2 bytes); the code line with an
+        // ideographic space (3 bytes), so stripping 2 bytes would cut inside it
+        let md = "  ```\n\u{3000}code\n  ```\n";
+        let blocks = parse(md, &|_| Link::Unknown);
+        assert_eq!(blocks.len(), 1);
+    }
+
     use super::*;
 
     fn res(t: &str) -> Link {

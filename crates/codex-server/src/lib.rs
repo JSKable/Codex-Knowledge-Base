@@ -264,6 +264,23 @@ pub fn router(state: S) -> Router {
         )
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
+        // A bug that panics inside a handler answers that one request with a 500 and a log
+        // line, instead of dropping the connection with no response.
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(panic_response))
+}
+
+fn panic_response(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic");
+    tracing::error!("request handler panicked: {msg}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        axum::Json(serde_json::json!({ "error": "Something went wrong on the server. Please try again." })),
+    )
+        .into_response()
 }
 
 /// Network-level IP allowlisting (CIDR or exact IPs). Loopback is always allowed so an

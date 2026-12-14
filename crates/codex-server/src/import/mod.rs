@@ -714,8 +714,11 @@ fn split_multi(s: &str) -> Vec<String> {
 /// "December 1, 2024 → December 3, 2024". ISO dates are accepted too. Returns YYYY-MM-DD.
 pub fn parse_date(s: &str) -> Option<String> {
     let s = s.split('→').next()?.trim();
-    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' && s[..10].chars().filter(|c| c.is_ascii_digit()).count() == 8 {
-        return Some(s[..10].to_string());
+    if let Some(d) = s.get(..10).filter(|d| {
+        let b = d.as_bytes();
+        b[4] == b'-' && b[7] == b'-' && d.chars().filter(|c| c.is_ascii_digit()).count() == 8
+    }) {
+        return Some(d.to_string());
     }
     const MONTHS: [&str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
     let mut parts = s.split_whitespace();
@@ -800,5 +803,15 @@ mod tests {
         let ids = HashMap::from([("a/B.md".to_string(), "p1".to_string())]);
         let html = "<a href=\"codex-import:a/B.md#x\">B</a> and <a href=\"codex-import:x.md\">x</a>";
         assert_eq!(resolve_links(html, &ids), "<a href=\"#/page/p1\">B</a> and <a>x</a>");
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn parse_date_does_not_cut_inside_a_character() {
+        // byte 10 falls inside 'é'
+        assert_eq!(super::parse_date("2024-01-0é"), None);
+        assert_eq!(super::parse_date("2024-01-05"), Some("2024-01-05".into()));
     }
 }

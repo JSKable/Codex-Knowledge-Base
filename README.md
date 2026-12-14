@@ -136,7 +136,7 @@ cargo tauri ios init && cargo tauri ios build            # needs macOS + Xcode +
 
 On Linux, install `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev` first.
 
-The **Release** GitHub Actions workflow builds all of these: macOS (Apple Silicon and Intel), Windows, Linux, an Android APK/AAB, an iOS simulator build, and the server container. Run it manually, or push a `v*` tag to create a draft release.
+The **Release** GitHub Actions workflow builds all of these: macOS (Apple Silicon and Intel), Windows, Linux, an Android APK/AAB, an iOS simulator build, and the server container. Publishing a release on GitHub (for example `v0.3.0`) runs it and attaches every build to that release. You can also run it manually: give the tag of an existing release to attach builds to it, or leave the tag empty to only build (the files then appear on the run page).
 
 Signing is not configured. Store releases (App Store, Play Store, notarized macOS, signed Windows) need your own certificates, added as repository secrets.
 

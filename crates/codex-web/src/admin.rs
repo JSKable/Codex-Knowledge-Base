@@ -1,6 +1,6 @@
 //! Organization administration: people & roles, security (IP allowlist, data residency,
 //! sharing policy), identity (OIDC SSO, SCIM), tamper-evident audit log, break-glass log,
-//! integrations and release rings.
+//! integrations, release rings and backups.
 
 use crate::{api, icons::Icon, shell::Avatar, state::*};
 use codex_core::*;
@@ -21,6 +21,7 @@ pub fn Admin(tab: String) -> impl IntoView {
         ("breakglass", "lock", "Break-glass"),
         ("integrations", "link", "Integrations"),
         ("rings", "activity", "Release rings"),
+        ("backups", "archive", "Backups"),
     ];
     let cur = tab.clone();
     view! {
@@ -36,6 +37,7 @@ pub fn Admin(tab: String) -> impl IntoView {
                 "breakglass" => view! { <BreakGlassLog/> }.into_any(),
                 "integrations" => view! { <Integrations/> }.into_any(),
                 "rings" => view! { <Rings/> }.into_any(),
+                "backups" => view! { <Backups/> }.into_any(),
                 _ => view! { <Users/> }.into_any(),
             }}
         </div>
@@ -491,5 +493,97 @@ fn Rings() -> impl IntoView {
                 </div>
             }).collect_view()}
         </div>
+    }
+}
+
+fn fmt_size(bytes: i64) -> String {
+    let b = bytes as f64;
+    if b >= 1e9 {
+        format!("{:.1} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.1} MB", b / 1e6)
+    } else if b >= 1e3 {
+        format!("{:.0} KB", b / 1e3)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Link that downloads an admin-only file (the session token rides in the query string,
+/// as for media, so a plain link works).
+fn admin_download_url(path: &str) -> String {
+    format!("{}?token={}", api::url(path), api::token().unwrap_or_default())
+}
+
+#[component]
+fn Backups() -> impl IntoView {
+    let status = RwSignal::new(None::<BackupStatus>);
+    let busy = RwSignal::new(false);
+    let load = move || {
+        leptos::task::spawn_local(async move {
+            match api::get::<BackupStatus>("/api/admin/backups").await {
+                Ok(s) => status.set(Some(s)),
+                Err(e) => ctx().err(e),
+            }
+        });
+    };
+    load();
+    let backup_now = move |_| {
+        busy.set(true);
+        spawn(async move {
+            let r: Result<BackupFile, String> = api::post("/api/admin/backups", &json!({})).await;
+            busy.set(false);
+            let b = r?;
+            ctx().ok(format!("Backup saved: {}", b.name));
+            load();
+            Ok(())
+        });
+    };
+    view! {
+        <div class="callout info"><span>"💾"</span><div>
+            "Snapshots are complete copies of the workspace database: pages, history, comments, databases, people and settings. Taking one never interrupts anyone who is editing. "
+            "A full backup also includes uploaded files (images, videos, attachments), packed as one zip with restore instructions inside."
+        </div></div>
+        {move || status.get().map(|s| view! {
+            <div class="muted sm">
+                {if s.every_hours == 0 {
+                    "Scheduled backups are off (CODEX_BACKUP_HOURS=0). ".to_string()
+                } else if s.every_hours == 24 {
+                    format!("A snapshot is taken automatically once a day; the newest {} are kept. ", s.keep)
+                } else {
+                    format!("A snapshot is taken automatically every {} hours; the newest {} are kept. ", s.every_hours, s.keep)
+                }}
+                "Saved in "<code>{s.folder.clone()}</code>
+            </div>
+        })}
+        <div class="row gap">
+            <button class="btn primary sm" disabled=move || busy.get() on:click=backup_now>
+                <Icon name="archive" size=14/>{move || if busy.get() { "Backing up…" } else { "Back up now" }}
+            </button>
+            <a class="btn sm" href=move || admin_download_url("/api/admin/backups/full") download="">
+                <Icon name="download" size=14/>"Download full backup (database + files)"
+            </a>
+        </div>
+        <table class="data-table">
+            <thead><tr><th>"Snapshot"</th><th>"Taken"</th><th>"Size"</th><th></th></tr></thead>
+            <tbody>
+                {move || match status.get() {
+                    None => view! { <tr><td colspan="4"><div class="skeleton"></div></td></tr> }.into_any(),
+                    Some(s) if s.files.is_empty() => view! { <tr><td colspan="4" class="muted">"No snapshots yet. The first scheduled one is taken a minute after the server starts, or use Back up now."</td></tr> }.into_any(),
+                    Some(s) => s.files.into_iter().map(|b| {
+                        let href = admin_download_url(&format!("/api/admin/backups/{}", b.name));
+                        view! {
+                            <tr>
+                                <td class="mono xs">{b.name.clone()}</td>
+                                <td class="nowrap xs" title=fmt_date(b.created_at)>{ago(b.created_at)}</td>
+                                <td class="xs">{fmt_size(b.size)}</td>
+                                <td><a class="btn sm ghost" href=href download=b.name.clone()><Icon name="download" size=14/>"Download"</a></td>
+                            </tr>
+                        }
+                    }).collect_view().into_any(),
+                }}
+            </tbody>
+        </table>
+        <p class="muted xs">"To restore, stop the server, put a snapshot (renamed to codex.db) in its data folder, and start it again. The full-backup zip has step-by-step instructions."</p>
     }
 }

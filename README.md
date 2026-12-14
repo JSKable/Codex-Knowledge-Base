@@ -119,7 +119,19 @@ For a single self-contained binary with the client baked in, build with
 | `CODEX_AI_MODEL` | built-in default | Override the Claude model |
 | `CODEX_TRUST_PROXY` | unset | Trust `X-Forwarded-For` (needed for the IP allowlist behind a proxy) |
 | `CODEX_NO_SEED` | unset | Skip the demo workspace |
+| `CODEX_BACKUP_HOURS` | `24` | Hours between automatic database snapshots; `0` turns them off |
+| `CODEX_BACKUP_KEEP` | `14` | How many snapshots to keep |
 | `CODEX_NOTION_API_URL` | `https://api.notion.com/v1` | Notion API base for the Notion importer (for a proxy or a test mock) |
+
+### Backups
+
+The server snapshots its database automatically, by default once a day, into `backups/` in the data directory, and keeps the newest 14. Snapshots are taken from a separate read connection, so they never pause editing.
+
+Admins can also manage backups under **Admin → Backups**:
+- take a snapshot on demand and download any snapshot;
+- download a **full backup**: one zip with the database, every uploaded file and restore instructions.
+
+To restore, stop the server, put the backup's `codex.db` (and `regions/` folder, for a full backup) into the data directory in place of the current ones, and start it again.
 
 ### Native apps (Tauri 2)
 

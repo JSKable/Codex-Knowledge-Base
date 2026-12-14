@@ -575,6 +575,27 @@ pub struct AuditVerify {
     pub first_bad: Option<i64>,
 }
 
+/// A database snapshot in the server's backups folder.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct BackupFile {
+    pub name: String,
+    pub size: i64,
+    pub created_at: i64,
+}
+
+/// Backup status for the admin screen.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct BackupStatus {
+    /// Where snapshots are written on the server (or this device, in the native app).
+    pub folder: String,
+    /// Hours between scheduled snapshots; 0 means scheduled backups are off.
+    pub every_hours: u64,
+    /// How many snapshots are kept.
+    pub keep: usize,
+    /// Newest first.
+    pub files: Vec<BackupFile>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Elevation {
     pub id: String,

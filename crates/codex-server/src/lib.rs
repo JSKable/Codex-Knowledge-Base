@@ -11,6 +11,7 @@ pub mod api_pages;
 pub mod api_spaces;
 pub mod auth;
 pub mod automation;
+pub mod backup;
 pub mod import;
 pub mod common;
 pub mod db;
@@ -243,6 +244,9 @@ pub fn router(state: S) -> Router {
         .route("/api/admin/audit/verify", get(ad::verify_audit))
         .route("/api/admin/elevations", get(ad::elevations))
         .route("/api/admin/scim-token", post(ad::scim_token))
+        .route("/api/admin/backups", get(backup::list_backups).post(backup::create_backup))
+        .route("/api/admin/backups/full", get(backup::full_backup))
+        .route("/api/admin/backups/{name}", get(backup::download_backup))
         .route("/api/tokens", get(ad::tokens).post(ad::create_token))
         .route("/api/tokens/{token}", delete(ad::delete_token))
         // SCIM 2.0
@@ -322,6 +326,7 @@ async fn static_files(State(st): State<S>, req: Request) -> Response {
 pub async fn spawn(cfg: Config) -> anyhow_lite::Result<SocketAddr> {
     let state = build_state(cfg.clone())?;
     automation::start_scheduler(state.clone());
+    backup::start_scheduler(state.clone());
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     let addr = listener.local_addr()?;
     let app = router(state);

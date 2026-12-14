@@ -305,7 +305,7 @@ select.input { cursor: pointer; }
 @keyframes pulse { 50% { transform: scale(0.92); opacity: 0.7; } }
 
 /* ---------------------------------------------------------------- app shell */
-.app { display: grid; grid-template-columns: 264px 1fr; height: 100vh; height: 100dvh; transition: grid-template-columns 0.2s; }
+.app { --sidebar-w: 264px; display: grid; grid-template-columns: var(--sidebar-w) 1fr; height: 100vh; height: 100dvh; transition: grid-template-columns 0.2s; }
 .app.sidebar-collapsed { grid-template-columns: 0 1fr; }
 .app.sidebar-collapsed .sidebar { visibility: hidden; }
 .sidebar { background: var(--bg-2); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
@@ -1184,3 +1184,15 @@ mark[data-color="red"], .bc-red_background { background: rgba(212, 76, 71, 0.16)
 .inbox-main { min-width: 0; }
 .inbox-title { font-weight: 500; }
 .inbox-row.unread .inbox-title { font-weight: 650; }
+
+/* ---------------------------------------------------------------- sidebar: resize, favorites */
+.sidebar-resize { position: fixed; top: 0; bottom: 0; left: calc(var(--sidebar-w) - 3px); width: 6px; cursor: col-resize; z-index: 30; }
+.sidebar-resize:hover, .app.resizing .sidebar-resize { background: linear-gradient(90deg, transparent 2px, var(--accent) 2px, var(--accent) 4px, transparent 4px); }
+.app.resizing { transition: none; user-select: none; cursor: col-resize; }
+.app.sidebar-collapsed .sidebar-resize { display: none; }
+@media (max-width: 760px) { .sidebar-resize { display: none; } }
+.favorites { padding: 0 8px; display: flex; flex-direction: column; }
+.fav-row { padding-left: 12px; gap: 8px; color: var(--text-2); font-size: 13.5px; }
+.fav-row .fav-icon { width: 18px; font-size: 14px; text-align: center; flex-shrink: 0; }
+.fav-row.active { color: var(--text); }
+.crumb-current { padding: 3px 6px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; max-width: 240px; }

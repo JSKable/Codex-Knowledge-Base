@@ -76,6 +76,8 @@ pub struct AppCtx {
     pub sidebar_open: RwSignal<bool>,
     pub new_page: RwSignal<Option<(String, Option<String>)>>,
     pub unread: RwSignal<usize>,
+    /// Starred pages, shown at the top of the sidebar.
+    pub favorites: RwSignal<Vec<PageMeta>>,
 }
 
 thread_local! {
@@ -100,6 +102,7 @@ impl AppCtx {
             sidebar_open: RwSignal::new(!crate::swipe::is_mobile()),
             new_page: RwSignal::new(None),
             unread: RwSignal::new(0),
+            favorites: RwSignal::new(vec![]),
         };
         CTX.with(|x| *x.borrow_mut() = Some(c));
         c
@@ -143,6 +146,16 @@ impl AppCtx {
             }
         });
         self.tree_rev.update(|v| *v += 1);
+        self.refresh_favorites();
+    }
+
+    pub fn refresh_favorites(&self) {
+        let favorites = self.favorites;
+        leptos::task::spawn_local(async move {
+            if let Ok(f) = crate::api::get::<Vec<PageMeta>>("/api/favorites").await {
+                favorites.set(f);
+            }
+        });
     }
 
     pub fn user_name(&self, id: &str) -> String {

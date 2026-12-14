@@ -36,6 +36,9 @@ curl -sf http://127.0.0.1:8099/api/admin/users -H "authorization: Bearer $T" -H 
   -d '{"email":"grace@example.com","name":"Grace Hopper","password":"supersecret2","role":"member"}' >/dev/null
 node tests/e2e/e2e2.js "$OUT"
 
+echo "== editor"
+node tests/e2e/editor.js "$OUT"
+
 echo "== 200 people on one whiteboard"
 node tests/e2e/load.js "${LOAD_CLIENTS:-200}" "${LOAD_SECONDS:-15}"
 

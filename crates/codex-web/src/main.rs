@@ -103,6 +103,35 @@ fn restore_scroll(target: i32, attempt: u32) {
     }
 }
 
+/// Every keyboard shortcut, opened with "?".
+#[component]
+fn ShortcutSheet(on_close: Callback<()>) -> impl IntoView {
+    let groups: [(&str, &[(&str, &str)]); 5] = [
+        ("Everywhere", &[("⌘K", "Search or ask"), ("?", "This list"), ("Esc", "Close a menu, panel or dialog")]),
+        ("Reading a page", &[("E", "Edit"), ("C", "Comments"), ("H", "Version history"), ("A", "Page analytics"), ("S", "Star"), ("⇧S", "Share")]),
+        ("Writing", &[("/", "Insert a block"), ("@", "Mention a person, page or date"), ("[[", "Link to a page"), ("⌘B ⌘I ⌘U", "Bold, italic, underline"), ("⌘K", "Link selected text"), ("Tab / ⇧Tab", "Indent / outdent"), ("⌘Z / ⌘⇧Z", "Undo / redo"), ("⌘D", "Duplicate block"), ("⌥⇧↑ / ⌥⇧↓", "Move block up / down"), ("Esc", "Stop editing")]),
+        ("Markdown", &[("# ## ###", "Headings"), ("- or *", "Bulleted list"), ("1.", "Numbered list"), ("[]", "To-do"), (">", "Quote"), ("```", "Code")]),
+        ("Whiteboard", &[("V", "Select"), ("H", "Hand (pan)"), ("S", "Sticky note"), ("R / O / D", "Rectangle, ellipse, diamond"), ("T", "Text"), ("A", "Arrow"), ("P", "Pen"), ("⌫", "Delete selection")]),
+    ];
+    view! {
+        <div class="modal-backdrop" on:click=move |_| on_close.run(())>
+            <div class="modal wide shortcuts" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" on:click=|ev| ev.stop_propagation()>
+                <div class="modal-head"><h2>"Keyboard shortcuts"</h2>
+                    <button class="icon-btn ghost" aria-label="Close" on:click=move |_| on_close.run(())><icons::Icon name="x"/></button></div>
+                <p class="muted sm">"On Windows and Linux use Ctrl for ⌘ and Alt for ⌥."</p>
+                <div class="shortcut-grid">
+                    {groups.into_iter().map(|(title, rows)| view! {
+                        <section>
+                            <h3>{title}</h3>
+                            {rows.iter().map(|(k, d)| view! { <div class="shortcut"><span class="grow">{*d}</span><kbd>{*k}</kbd></div> }).collect_view()}
+                        </section>
+                    }).collect_view()}
+                </div>
+            </div>
+        </div>
+    }
+}
+
 #[component]
 fn App() -> impl IntoView {
     let c = AppCtx::new();
@@ -140,7 +169,15 @@ fn App() -> impl IntoView {
     });
 
     // global shortcuts
+    let help = RwSignal::new(false);
     let kb = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == "?" && !typing_in_field(&ev) && !ev.meta_key() && !ev.ctrl_key() {
+            ev.prevent_default();
+            help.update(|h| *h = !*h);
+        }
+        if ev.key() == "Escape" && help.get_untracked() {
+            help.set(false);
+        }
         if (ev.meta_key() || ev.ctrl_key()) && ev.key().eq_ignore_ascii_case("k") {
             ev.prevent_default();
             c.palette.update(|p| *p = !*p);
@@ -214,6 +251,9 @@ fn App() -> impl IntoView {
             }
         }}
         <Toasts/>
+        <Show when=move || help.get()>
+            <ShortcutSheet on_close=Callback::new(move |_| help.set(false))/>
+        </Show>
         <ai_panel::AiResultHost/>
     }
 }

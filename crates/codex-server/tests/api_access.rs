@@ -429,3 +429,21 @@ async fn favorites_are_your_starred_pages_you_can_still_see() {
     app.restrict(&admin, &b, &[(&admin_id, true)]).await;
     assert_eq!(ids(app.get("/api/favorites", Some(&alice)).await.1), [a]);
 }
+
+#[tokio::test]
+async fn page_width_and_cover_are_saved_and_checked() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (viewer, viewer_id) = app.user(&admin, "v@example.com", "member").await;
+    let sp = app.space(&admin, "Docs").await;
+    let p = app.page(&admin, &sp, None, "Guide").await;
+    let path = format!("/api/pages/{p}");
+    assert_eq!(app.put(&path, Some(&admin), json!({"width": "full", "cover": "g:ocean"})).await.0, StatusCode::OK);
+    let (_, full) = app.get(&path, Some(&admin)).await;
+    assert_eq!(full["layout"], json!({"width": "full", "cover": "g:ocean"}));
+    assert_eq!(app.put(&path, Some(&admin), json!({"width": "huge"})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(app.put(&path, Some(&admin), json!({"cover": "not-a-media-id"})).await.0, StatusCode::BAD_REQUEST);
+    // only editors change the layout
+    app.put(&format!("/api/spaces/{sp}/members"), Some(&admin), json!({"user_id": viewer_id, "role": "viewer"})).await;
+    assert_eq!(app.put(&path, Some(&viewer), json!({"width": "narrow"})).await.0, StatusCode::FORBIDDEN);
+}

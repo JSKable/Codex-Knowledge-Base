@@ -124,6 +124,8 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
     doc.children.set(initial.children.clone());
     let room = Room::open(id.clone());
     let title = RwSignal::new(initial.meta.title.clone());
+    let layout = RwSignal::new(initial.layout.clone());
+    let cover_open = RwSignal::new(false);
     let panel = RwSignal::new(if comment.is_some() { Panel::Comments } else { Panel::None });
     let comments_rev = RwSignal::new(0u32);
     let pending_comment = RwSignal::new(None::<(String, String)>);
@@ -142,6 +144,7 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                 doc.blocks.set(p.blocks.clone());
                 doc.children.set(p.children.clone());
                 title.set(p.meta.title.clone());
+                layout.set(p.layout.clone());
             }
         }
     });
@@ -178,6 +181,9 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
         }),
         on_task: Callback::new(move |x: (String, String)| task_quote.set(Some(x))),
         recorder,
+        block_menu: RwSignal::new(None),
+        mention: RwSignal::new(None),
+        history: StoredValue::new(Default::default()),
     };
 
     // title editing (debounced, realtime)
@@ -261,6 +267,33 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
     };
 
     let more_open = RwSignal::new(false);
+    // width / cover changes save straight away
+    let set_layout = move |field: &'static str, value: String| {
+        layout.update(|l| if field == "width" { l.width = value.clone() } else { l.cover = value.clone() });
+        let id = idv.get_value();
+        spawn(async move {
+            let _: PageMeta = api::put(&format!("/api/pages/{id}"), &json!({ field: value })).await?;
+            Ok(())
+        });
+    };
+    let upload_cover = move || {
+        use wasm_bindgen::JsCast;
+        let input: web_sys::HtmlInputElement = document().create_element("input").unwrap().unchecked_into();
+        input.set_type("file");
+        input.set_accept("image/*");
+        let inp = input.clone();
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            let Some(f) = inp.files().and_then(|l| l.get(0)) else { return };
+            spawn(async move {
+                let m = api::upload(&f, &f.name(), &f.type_(), None).await?;
+                set_layout("cover", m.id);
+                Ok(())
+            });
+        });
+        input.set_onchange(Some(cb.as_ref().unchecked_ref()));
+        cb.forget();
+        input.click();
+    };
     let kind_s = StoredValue::new(kind.clone());
 
     let body = match kind.as_str() {
@@ -294,6 +327,19 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
     };
 
     let is_doc = matches!(kind.as_str(), "page" | "live");
+
+    // A "Copy link to block" link (…?block=ID): scroll to that block and flash it.
+    if let Some(bid) = current_hash().split_once('?').and_then(|(_, q)| q.split('&').find_map(|kv| kv.strip_prefix("block=")).map(String::from)) {
+        set_timeout(
+            move || {
+                if let Some(el) = document().get_element_by_id(&format!("b-{bid}")) {
+                    crate::blocks_view::scroll_to_block(&bid);
+                    let _ = el.class_list().add_1("flash");
+                }
+            },
+            std::time::Duration::from_millis(400),
+        );
+    }
 
     // Number of blocks that differ from the published version (added, changed or removed).
     let unpublished_changes = move || {
@@ -407,13 +453,54 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                         <div class="menu-wrap">
                             <button class="icon-btn" data-tip="More actions" aria-label="More actions" on:click=move |_| more_open.update(|o| *o = !*o)><Icon name="more"/></button>
                             <Show when=move || more_open.get()>
-                                <MoreMenu page=page reload=reload close=Callback::new(move |_| more_open.set(false)) panel=panel recorder=recorder/>
+                                <MoreMenu page=page reload=reload close=Callback::new(move |_| more_open.set(false)) panel=panel recorder=recorder
+                                    width=Signal::derive(move || layout.get().width) set_width=Callback::new(move |w: String| set_layout("width", w))/>
                             </Show>
                         </div>
                     </div>
                 })}
-                <div class="page-content" class:wide=!is_doc>
+                {move || {
+                    let cover = layout.get().cover;
+                    (!cover.is_empty()).then(|| {
+                        let style = match cover.strip_prefix("g:") {
+                            Some(g) => format!("background:{}", cover_gradient(g)),
+                            None => format!("background-image:url('{}')", crate::blocks_view::media_src(&cover)),
+                        };
+                        view! {
+                            <div class="page-cover" style=style>
+                                {can_edit.then(|| view! {
+                                    <div class="cover-actions">
+                                        <button class="btn sm" on:click=move |_| cover_open.set(true)>"Change cover"</button>
+                                        <button class="btn sm" on:click=move |_| set_layout("cover", String::new())>"Remove"</button>
+                                    </div>
+                                })}
+                            </div>
+                        }
+                    })
+                }}
+                <Show when=move || cover_open.get()>
+                    <div class="backdrop-clear" on:click=move |_| cover_open.set(false)></div>
+                    <div class="popover cover-picker">
+                        <div class="label-sm">"Colors"</div>
+                        <div class="cover-swatches">
+                            {COVER_GRADIENTS.iter().map(|(k, g)| {
+                                let k = *k;
+                                view! { <button class="cover-swatch" style=format!("background:{g}") aria-label=format!("Cover: {k}") on:click=move |_| { cover_open.set(false); set_layout("cover", format!("g:{k}")); }></button> }
+                            }).collect_view()}
+                        </div>
+                        <button class="btn sm block" on:click=move |_| { cover_open.set(false); upload_cover(); }><Icon name="upload" size=14/>"Upload an image"</button>
+                    </div>
+                </Show>
+                <div class=move || format!("page-content width-{}", if layout.get().width.is_empty() { "normal".to_string() } else { layout.get().width })
+                    class:wide=!is_doc class:has-cover=move || !layout.get().cover.is_empty()>
                     <div class="page-head">
+                        {(can_edit && is_doc).then(|| view! {
+                            <div class="head-actions">
+                                <Show when=move || layout.get().cover.is_empty()>
+                                    <button class="link-btn xs" on:click=move |_| cover_open.set(true)><Icon name="image" size=13/>" Add cover"</button>
+                                </Show>
+                            </div>
+                        })}
                         <button class="page-icon" on:click=set_icon title="Change icon">{move || page_icon(&meta.get())}</button>
                         {move || if can_edit && (editing.get() || !is_doc) {
                             view! { <input class="title-input" placeholder="Untitled" prop:value=move || title.get() on:input=on_title/> }.into_any()
@@ -514,7 +601,7 @@ fn ChildPages() -> impl IntoView {
 }
 
 #[component]
-fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Callback<()>, panel: RwSignal<Panel>, recorder: RwSignal<bool>) -> impl IntoView {
+fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Callback<()>, panel: RwSignal<Panel>, recorder: RwSignal<bool>, width: Signal<String>, set_width: Callback<String>) -> impl IntoView {
     let c = ctx();
     let f = page.get_untracked().unwrap_or_default();
     let id = StoredValue::new(f.meta.id.clone());
@@ -602,8 +689,29 @@ fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Call
         download(&format!("{}.md", p.meta.title), &md, "text/markdown");
     };
     let is_doc = matches!(kind.as_str(), "page" | "live");
+    // reading stats, from what readers see (the draft while editing)
+    let (words, minutes) = {
+        let doc = use_context::<DocCtx>();
+        let text: String = doc.map(|d| d.blocks.get_untracked()).unwrap_or_default().iter().map(|b| text::strip_html(&b.text) + " ").collect();
+        let w = text.split_whitespace().count();
+        (w, (w as f64 / 230.0).ceil().max(1.0) as usize)
+    };
     view! {
         <div class="menu" on:mouseleave=move |_| close.run(())>
+            {is_doc.then(|| view! {
+                <div class="menu-info muted xs">{format!("{words} word{} · {minutes} min read", if words == 1 { "" } else { "s" })}</div>
+                {can_edit.then(|| view! {
+                    <div class="menu-row">
+                        <span class="xs muted">"Width"</span>
+                        <div class="seg mini">
+                            {[("narrow", "Narrow"), ("normal", "Normal"), ("full", "Full")].into_iter().map(|(k, l)| view! {
+                                <button class:active=move || { let w = width.get(); w == k || (w.is_empty() && k == "normal") } on:click=move |_| set_width.run(k.to_string())>{l}</button>
+                            }).collect_view()}
+                        </div>
+                    </div>
+                })}
+                <div class="menu-sep"></div>
+            })}
             {(is_doc && can_edit).then(|| view! {
                 <button class="menu-item" on:click=convert><Icon name="refresh"/>{if kind == "live" { "Convert to structured page" } else { "Convert to live doc" }}</button>
             })}
@@ -781,4 +889,20 @@ pub fn TaskModal(page_id: String, quote: String, on_close: Callback<()>, on_crea
             </div>
         </div>
     }
+}
+
+/// Cover colours: (name, CSS background).
+pub const COVER_GRADIENTS: [(&str, &str); 8] = [
+    ("aurora", "linear-gradient(120deg,#7c5cff,#ec4899 55%,#f59e0b)"),
+    ("ocean", "linear-gradient(120deg,#0ea5e9,#14b8a6)"),
+    ("forest", "linear-gradient(120deg,#22c55e,#14532d)"),
+    ("sunset", "linear-gradient(120deg,#f97316,#db2777)"),
+    ("dusk", "linear-gradient(120deg,#1e1b4b,#7c3aed)"),
+    ("sand", "linear-gradient(120deg,#fde68a,#f59e0b)"),
+    ("slate", "linear-gradient(120deg,#334155,#64748b)"),
+    ("rose", "linear-gradient(120deg,#fecdd3,#fb7185)"),
+];
+
+fn cover_gradient(name: &str) -> &'static str {
+    COVER_GRADIENTS.iter().find(|g| g.0 == name).map(|g| g.1).unwrap_or(COVER_GRADIENTS[0].1)
 }

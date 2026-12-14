@@ -36,6 +36,45 @@ pub struct Ed {
     pub on_comment: Callback<(String, String)>,
     pub on_task: Callback<(String, String)>,
     pub recorder: RwSignal<bool>,
+    /// Open block menu: (block id, x, y).
+    pub block_menu: RwSignal<Option<(String, f64, f64)>>,
+    /// Open @ / [[ mention picker.
+    pub mention: RwSignal<Option<MentionState>>,
+    pub history: StoredValue<History>,
+}
+
+/// One undoable step: each change is (block before, block after); None means absent.
+type Step = Vec<(Option<Block>, Option<Block>)>;
+
+/// Undo/redo for changes across blocks (inserting, deleting, moving, splitting, turning
+/// into). Typing inside a block is left to the browser's own undo.
+#[derive(Default)]
+pub struct History {
+    past: Vec<(f64, Step)>,
+    future: Vec<Step>,
+    last_text_at: f64,
+    replaying: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MentionState {
+    pub block: String,
+    /// "@" or "[["
+    pub trigger: String,
+    pub query: String,
+    pub x: f64,
+    pub y: f64,
+    pub sel: usize,
+    pub items: Vec<MentionItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MentionItem {
+    pub icon: String,
+    pub label: String,
+    pub hint: String,
+    /// HTML inserted for it
+    pub html: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,13 +108,93 @@ impl Ed {
 
     pub fn upsert(&self, mut b: Block) {
         b.ts = 0; // server orders writes (LWW by arrival)
+        let before = self.get(&b.id);
+        if before.as_ref() != Some(&b) {
+            self.record(before, Some(b.clone()));
+        }
         self.apply_local(b.clone());
         self.live.send(&WsMsg::Block { from: String::new(), block: b });
     }
 
     pub fn delete(&self, id: &str) {
+        let before = self.get(id);
+        if before.is_some() {
+            self.record(before, None);
+        }
         self.doc.blocks.update(|v| v.retain(|b| b.id != id));
         self.live.send(&WsMsg::BlockDel { from: String::new(), id: id.to_string() });
+    }
+
+    /// Add a change to the undo history. Changes within a few milliseconds of each other
+    /// (one key press splitting a block, a whole paste) undo together.
+    fn record(&self, before: Option<Block>, after: Option<Block>) {
+        let now = js_sys::Date::now();
+        self.history.try_update_value(|h| {
+            if h.replaying {
+                return;
+            }
+            h.future.clear();
+            match h.past.last_mut() {
+                Some((at, step)) if now - *at < 60.0 => {
+                    *at = now;
+                    step.push((before, after));
+                }
+                _ => h.past.push((now, vec![(before, after)])),
+            }
+            if h.past.len() > 200 {
+                h.past.remove(0);
+            }
+        });
+    }
+
+    /// Whether ⌘Z should undo a block change rather than the browser's text undo: yes
+    /// when the last block change came after the last typing.
+    pub fn owns_undo(&self) -> bool {
+        self.history.try_with_value(|h| h.past.last().is_some_and(|(at, _)| *at >= h.last_text_at) || !h.future.is_empty()).unwrap_or(false)
+    }
+
+    pub fn undo(&self) -> bool {
+        let Some((_, step)) = self.history.try_update_value(|h| h.past.pop()).flatten() else { return false };
+        self.replay(step.iter().rev().map(|(b, a)| (a.clone(), b.clone())).collect());
+        self.history.update_value(|h| h.future.push(step));
+        true
+    }
+
+    pub fn redo(&self) -> bool {
+        let Some(step) = self.history.try_update_value(|h| h.future.pop()).flatten() else { return false };
+        self.replay(step.clone());
+        self.history.update_value(|h| h.past.push((js_sys::Date::now(), step)));
+        true
+    }
+
+    /// Apply changes (from, to) without recording them, and refresh the blocks on screen.
+    fn replay(&self, changes: Vec<(Option<Block>, Option<Block>)>) {
+        self.history.update_value(|h| h.replaying = true);
+        let mut focus = None;
+        for (from, to) in changes {
+            match (from, to) {
+                (_, Some(mut b)) => {
+                    // a fresh write: the server keeps the latest write per block, and the
+                    // old copy's timestamp would lose to the change being undone
+                    b.ts = 0;
+                    if let Some(el) = document().get_element_by_id(&format!("e-{}", b.id)).and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
+                        el.set_inner_html(&b.text);
+                    }
+                    focus = Some(b.id.clone());
+                    self.apply_local(b.clone());
+                    self.live.send(&WsMsg::Block { from: String::new(), block: b });
+                }
+                (Some(b), None) => {
+                    self.doc.blocks.update(|v| v.retain(|x| x.id != b.id));
+                    self.live.send(&WsMsg::BlockDel { from: String::new(), id: b.id });
+                }
+                (None, None) => {}
+            }
+        }
+        self.history.update_value(|h| h.replaying = false);
+        if let Some(id) = focus.filter(|id| self.get(id).is_some_and(|b| is_text(&b.kind))) {
+            self.focus(&id, true);
+        }
     }
 
     /// Debounced send of a text edit (local state updates immediately).
@@ -84,6 +203,7 @@ impl Ed {
         if b.text == html {
             return;
         }
+        self.history.try_update_value(|h| h.last_text_at = js_sys::Date::now());
         b.text = html;
         self.apply_local(b);
         let mut gen = 0;
@@ -195,6 +315,73 @@ impl Ed {
     pub fn focus(&self, id: &str, at_end: bool) {
         self.focus_req.set(Some((id.to_string(), at_end)));
     }
+
+    /// Copy a block and everything nested in it, right after the original.
+    pub fn duplicate(&self, id: &str) {
+        let plan = self.doc.blocks.with_untracked(|v| {
+            let i = v.iter().position(|b| b.id == id)?;
+            let end = outline::subtree_end(v, i);
+            Some((v[i..end].to_vec(), v[end - 1].pos, v.get(end).map(|b| b.pos)))
+        });
+        let Some((blocks, after, before)) = plan else { return };
+        let n = blocks.len() as f64;
+        let hi = before.unwrap_or(after + 1024.0 * (n + 1.0));
+        let step = (hi - after) / (n + 1.0);
+        let mut first = None;
+        for (k, mut b) in blocks.into_iter().enumerate() {
+            b.id = uid();
+            b.pos = after + step * (k as f64 + 1.0);
+            first.get_or_insert(b.id.clone());
+            self.upsert(b);
+        }
+        if let Some(f) = first {
+            self.focus(&f, true);
+        }
+    }
+
+    /// The previous/next block on the same level (skipping nested blocks).
+    fn sibling(&self, id: &str, next: bool) -> Option<String> {
+        self.doc.blocks.with_untracked(|v| {
+            let i = v.iter().position(|b| b.id == id)?;
+            let d = outline::indent(&v[i]);
+            if next {
+                let j = outline::subtree_end(v, i);
+                v.get(j).filter(|b| outline::indent(b) == d).map(|b| b.id.clone())
+            } else {
+                v[..i].iter().rev().take_while(|b| outline::indent(b) >= d).find(|b| outline::indent(b) == d).map(|b| b.id.clone())
+            }
+        })
+    }
+
+    pub fn move_up(&self, id: &str) {
+        if let Some(prev) = self.sibling(id, false) {
+            self.move_after(&prev, id);
+        }
+    }
+
+    pub fn move_down(&self, id: &str) {
+        if let Some(next) = self.sibling(id, true) {
+            self.move_after(id, &next);
+        }
+    }
+
+    /// Change a block's type, keeping its text and nesting.
+    pub fn turn_into(&self, id: &str, kind: &str) {
+        let Some(mut b) = self.get(id) else { return };
+        if let Some(el) = document().get_element_by_id(&format!("e-{id}")).and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
+            b.text = clean_html(&el.inner_html());
+        }
+        let ind = outline::indent(&b);
+        b.kind = kind.into();
+        b.props = match kind {
+            "todo" => json!({"checked": false}),
+            "callout" => json!({"tone": "info", "emoji": "💡"}),
+            _ => json!({}),
+        };
+        outline::set_indent(&mut b.props, ind);
+        self.upsert(b);
+        self.focus(id, true);
+    }
 }
 
 // ------------------------------------------------------------------ DOM helpers
@@ -254,6 +441,10 @@ fn split_at_caret(el: &HtmlElement) -> (String, String) {
         let _ = tmp.append_child(&f);
     }
     (clean_html(&el.inner_html()), clean_html(&tmp.inner_html()))
+}
+
+fn in_editor(ev: &web_sys::KeyboardEvent) -> bool {
+    ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|e| e.closest(".doc.editing").ok().flatten()).is_some()
 }
 
 fn clean_html(s: &str) -> String {
@@ -326,14 +517,96 @@ pub const SLASH: &[SlashItem] = &[
     SlashItem { key: "ai-flow", label: "AI: flow from text", hint: "Steps → process diagram", icon: "🔀" },
 ];
 
-pub fn slash_filtered(filter: &str) -> Vec<&'static SlashItem> {
+fn slash_section(key: &str) -> &'static str {
+    match key {
+        "p" | "h1" | "h2" | "h3" | "quote" | "callout" | "code" | "divider" => "Basic blocks",
+        "bullet" | "numbered" | "todo" | "toggle" | "columns" => "Lists & layout",
+        "image" | "video" | "embed" => "Media",
+        k if k.starts_with("ai-") => "AI",
+        _ => "Page elements",
+    }
+}
+
+/// Extra words a block answers to in the slash menu.
+fn slash_aliases(key: &str) -> &'static str {
+    match key {
+        "p" => "paragraph plain text",
+        "h1" => "title heading1",
+        "bullet" => "ul unordered dash",
+        "numbered" => "ol ordered steps",
+        "todo" => "checkbox task checklist",
+        "toggle" => "collapse details accordion",
+        "callout" => "note info warning tip",
+        "code" => "snippet pre",
+        "divider" => "hr line separator rule",
+        "embed" => "link url youtube loom figma bookmark",
+        "image" => "picture photo upload",
+        "video" => "record loom screen camera",
+        "toc" => "contents outline",
+        "date" => "today calendar",
+        _ => "",
+    }
+}
+
+/// How well `query` matches `text`: whole-word starts beat substrings beat letters in
+/// order (so "hdg" still finds Heading). None when it doesn't match at all.
+fn fuzzy_score(text: &str, query: &str) -> Option<u32> {
+    let t = text.to_lowercase();
+    if t.split_whitespace().any(|w| w.starts_with(query)) {
+        return Some(300);
+    }
+    if t.contains(query) {
+        return Some(200);
+    }
+    let mut chars = t.chars();
+    for q in query.chars() {
+        chars.find(|c| *c == q)?;
+    }
+    Some(100)
+}
+
+const RECENT_KEY: &str = "codex.slash.recent";
+
+fn recent_slash() -> Vec<String> {
+    api::store_get(RECENT_KEY).map(|s| s.split(',').filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default()
+}
+
+fn remember_slash(key: &str) {
+    let mut r = recent_slash();
+    r.retain(|k| k != key);
+    r.insert(0, key.to_string());
+    r.truncate(4);
+    api::store_set(RECENT_KEY, &r.join(","));
+}
+
+/// Slash menu entries as (section, item), in display order. With no query: recently used
+/// first, then every block by section. With a query: best matches first.
+pub fn slash_entries(filter: &str) -> Vec<(&'static str, &'static SlashItem)> {
     let f = filter.to_lowercase();
     let ai = ctx().ai_enabled_untracked();
-    SLASH
-        .iter()
-        .filter(|s| ai || !s.key.starts_with("ai-"))
-        .filter(|s| f.is_empty() || s.label.to_lowercase().contains(&f) || s.key.contains(&f))
-        .collect()
+    let usable = || SLASH.iter().filter(move |s| ai || !s.key.starts_with("ai-"));
+    if f.is_empty() {
+        let recent = recent_slash();
+        let mut out: Vec<(&'static str, &'static SlashItem)> =
+            recent.iter().filter_map(|k| usable().find(|s| s.key == k)).map(|s| ("Recently used", s)).collect();
+        let order = ["Basic blocks", "Lists & layout", "Media", "Page elements", "AI"];
+        for sec in order {
+            out.extend(usable().filter(|s| slash_section(s.key) == sec && !recent.iter().any(|k| k == s.key)).map(|s| (sec, s)));
+        }
+        return out;
+    }
+    let mut scored: Vec<(u32, &'static SlashItem)> = usable()
+        .filter_map(|s| {
+            let words = format!("{} {} {}", s.label, s.key, slash_aliases(s.key));
+            fuzzy_score(&words, &f).map(|sc| (sc, s))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().map(|(_, s)| ("Best matches", s)).collect()
+}
+
+pub fn slash_filtered(filter: &str) -> Vec<&'static SlashItem> {
+    slash_entries(filter).into_iter().map(|(_, s)| s).collect()
 }
 
 /// Convert "# Heading\n- item\n…" text into blocks.
@@ -391,6 +664,7 @@ pub fn insert_lines_after(ed: Ed, after: &str, text: &str) {
 
 fn run_slash(ed: Ed, block_id: String, key: &str) {
     ed.slash.set(None);
+    remember_slash(key);
     let Some(mut b) = ed.get(&block_id) else { return };
     let el = document().get_element_by_id(&format!("e-{block_id}")).and_then(|e| e.dyn_into::<HtmlElement>().ok());
     // strip the "/filter" text the user typed
@@ -575,6 +849,39 @@ pub fn Editor(ed: Ed, can_edit: bool) -> impl IntoView {
         }
         ed.toolbar.set(None);
     };
+    // ⌘Z / ⌘⇧Z (or ⌘Y) undo block changes; typing within a block keeps the
+    // browser's own undo. ⌘D duplicates, ⌥⇧↑/↓ move the current block.
+    if can_edit {
+        let handle = window_event_listener(leptos::ev::keydown, move |ev| {
+            let m = ev.meta_key() || ev.ctrl_key();
+            let in_other_field = typing_in_field(&ev) && !in_editor(&ev);
+            if in_other_field {
+                return;
+            }
+            let key = ev.key().to_lowercase();
+            if m && key == "z" && !ev.shift_key() && ed.owns_undo() {
+                if ed.undo() {
+                    ev.prevent_default();
+                }
+            } else if m && ((key == "z" && ev.shift_key()) || key == "y") {
+                if ed.redo() {
+                    ev.prevent_default();
+                }
+            } else if let Some(id) = ed.focused.get_untracked().filter(|_| in_editor(&ev)) {
+                if m && key == "d" {
+                    ev.prevent_default();
+                    ed.flush(&id);
+                    ed.duplicate(&id);
+                } else if ev.alt_key() && ev.shift_key() && (key == "arrowup" || key == "arrowdown") {
+                    ev.prevent_default();
+                    ed.flush(&id);
+                    if key == "arrowup" { ed.move_up(&id) } else { ed.move_down(&id) }
+                    ed.focus(&id, true);
+                }
+            }
+        });
+        on_cleanup(move || handle.remove());
+    }
     let add_end = move |_| {
         let last = ed.doc.blocks.with_untracked(|v| v.last().cloned());
         match last {
@@ -593,7 +900,94 @@ pub fn Editor(ed: Ed, can_edit: bool) -> impl IntoView {
             {can_edit.then(|| view! { <div class="doc-tail" on:click=add_end><span class="muted">"Click to add a block, or type / for commands"</span></div> })}
         </div>
         <SlashMenu ed=ed/>
+        <MentionMenu ed=ed/>
+        <BlockMenu ed=ed/>
         <FormatToolbar ed=ed/>
+    }
+}
+
+/// "+" in a block's gutter: a new paragraph below (or this one, if it's an empty
+/// paragraph), with the block picker open.
+fn add_block_below(ed: Ed, id: &str) {
+    let target = match ed.get(id) {
+        Some(b) if b.kind == "p" && text::strip_html(&b.text).trim().is_empty() => b.id,
+        Some(b) => {
+            let mut props = json!({});
+            outline::set_indent(&mut props, outline::indent(&b));
+            let anchor = ed.doc.blocks.with_untracked(|v| {
+                let i = v.iter().position(|x| x.id == b.id)?;
+                Some(v[outline::subtree_end(v, i) - 1].id.clone())
+            });
+            ed.insert_after(Some(&anchor.unwrap_or(b.id)), "p", "", props)
+        }
+        None => return,
+    };
+    ed.focus(&target, false);
+    request_animation_frame(move || {
+        let (x, y) = document()
+            .get_element_by_id(&format!("e-{target}"))
+            .map(|e| {
+                let r = e.get_bounding_client_rect();
+                (r.left(), r.bottom())
+            })
+            .unwrap_or((200.0, 200.0));
+        ed.slash.set(Some(SlashState { block: target.clone(), filter: String::new(), x, y, sel: 0 }));
+    });
+}
+
+const TURN_INTO: [(&str, &str); 11] = [
+    ("p", "Text"), ("h1", "Heading 1"), ("h2", "Heading 2"), ("h3", "Heading 3"), ("bullet", "Bulleted list"), ("numbered", "Numbered list"),
+    ("todo", "To-do"), ("toggle", "Toggle"), ("quote", "Quote"), ("callout", "Callout"), ("code", "Code"),
+];
+
+#[component]
+fn BlockMenu(ed: Ed) -> impl IntoView {
+    let turn_open = RwSignal::new(false);
+    let close = move || {
+        ed.block_menu.set(None);
+        turn_open.set(false);
+    };
+    view! {
+        {move || ed.block_menu.get().map(|(id, x, y)| {
+            let b = ed.get(&id);
+            let text_kind = b.as_ref().is_some_and(|b| is_text(&b.kind));
+            let idv = StoredValue::new(id.clone());
+            let maxh = window().inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(800.0);
+            let top = y.min(maxh - 380.0).max(8.0);
+            let act = move |f: fn(Ed, &str)| move |_| { let id = idv.get_value(); close(); f(ed, &id); };
+            view! {
+                <div class="backdrop-clear" on:click=move |_| close()></div>
+                <div class="menu block-menu" role="menu" style=format!("left:{x}px;top:{top}px")
+                    on:keydown=move |ev| if ev.key() == "Escape" { close() }>
+                    {text_kind.then(|| view! {
+                        <button class="menu-item" role="menuitem" aria-expanded=move || turn_open.get().to_string() on:click=move |_| turn_open.update(|o| *o = !*o)>
+                            <Icon name="refresh"/>"Turn into"<span class="grow"></span><Icon name="chev-right" size=12/>
+                        </button>
+                        <Show when=move || turn_open.get()>
+                            <div class="turn-into">
+                                {TURN_INTO.iter().map(|(k, l)| {
+                                    let k = *k;
+                                    view! { <button class="menu-item sm" role="menuitem" on:click=move |_| { let id = idv.get_value(); close(); ed.turn_into(&id, k); }>{*l}</button> }
+                                }).collect_view()}
+                            </div>
+                        </Show>
+                    })}
+                    <button class="menu-item" role="menuitem" on:click=act(|ed, id| ed.duplicate(id))><Icon name="file"/>"Duplicate"<span class="grow"></span><kbd>"⌘D"</kbd></button>
+                    <button class="menu-item" role="menuitem" on:click=act(|ed, id| ed.move_up(id))><Icon name="arrow"/>"Move up"<span class="grow"></span><kbd>"⌥⇧↑"</kbd></button>
+                    <button class="menu-item" role="menuitem" on:click=act(|ed, id| ed.move_down(id))><Icon name="arrow"/>"Move down"<span class="grow"></span><kbd>"⌥⇧↓"</kbd></button>
+                    <button class="menu-item" role="menuitem" on:click=act(|ed, id| {
+                        copy_text(&format!("{}/#/page/{}?block={}", origin(), ed.page_id(), id));
+                        ctx().ok("Link to this block copied");
+                    })><Icon name="link"/>"Copy link to block"</button>
+                    <button class="menu-item" role="menuitem" on:click=act(|ed, id| {
+                        let q = ed.get(id).map(|b| text::strip_html(&b.text)).unwrap_or_default();
+                        ed.on_comment.run((id.to_string(), q.chars().take(200).collect()));
+                    })><Icon name="message"/>"Comment"</button>
+                    <div class="menu-sep"></div>
+                    <button class="menu-item danger" role="menuitem" on:click=act(|ed, id| ed.delete(id))><Icon name="trash"/>"Delete"</button>
+                </div>
+            }
+        })}
     }
 }
 
@@ -630,13 +1024,21 @@ fn BlockRow(ed: Ed, id: String, can_edit: bool, nums: Memo<HashMap<String, usize
             }
         >
             {can_edit.then(|| view! {
-                <div class="blk-handle" draggable="true" title="Drag to move · click for options"
-                    on:dragstart=move |ev| { if let Some(dt) = ev.data_transfer() { let _ = dt.set_data("text/codex-block", &idv.get_value()); } }
-                    on:click=move |_| {
-                        let id = idv.get_value();
-                        if confirm("Delete this block?") { ed.delete(&id); }
-                    }>
-                    <Icon name="drag" size=14/>
+                <div class="blk-gutter" contenteditable="false">
+                    <button class="blk-add" data-tip="Add a block below" aria-label="Add a block below" tabindex="-1"
+                        on:mousedown=|ev| ev.prevent_default()
+                        on:click=move |_| add_block_below(ed, &idv.get_value())>
+                        <Icon name="plus" size=14/>
+                    </button>
+                    <div class="blk-handle" draggable="true" role="button" tabindex="-1" aria-label="Block options (drag to move)" data-tip="Drag to move · click for options"
+                        on:dragstart=move |ev| { if let Some(dt) = ev.data_transfer() { let _ = dt.set_data("text/codex-block", &idv.get_value()); } }
+                        on:click=move |ev: leptos::ev::MouseEvent| {
+                            let r = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).map(|e| e.get_bounding_client_rect());
+                            let (x, y) = r.map(|r| (r.left(), r.bottom() + 4.0)).unwrap_or((ev.client_x() as f64, ev.client_y() as f64));
+                            ed.block_menu.set(Some((idv.get_value(), x, y)));
+                        }>
+                        <Icon name="drag" size=14/>
+                    </div>
                 </div>
             })}
             <Show when=is_heading>
@@ -682,6 +1084,8 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
         let html = clean_html(&el.inner_html());
         let plain = el.inner_text();
         let id = idv.get_value();
+        // @ or [[ mention picker
+        detect_mention(ed, &id, &plain);
         // slash menu
         if let Some(i) = plain.rfind('/') {
             let after = &plain[i + 1..];
@@ -722,6 +1126,33 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
         let el: HtmlElement = el.into();
         let id = idv.get_value();
         let Some(b) = ed.get(&id) else { return };
+        // mention picker navigation
+        if let Some(m) = ed.mention.get_untracked().filter(|m| m.block == id && !m.items.is_empty()) {
+            match ev.key().as_str() {
+                "ArrowDown" => {
+                    ev.prevent_default();
+                    ed.mention.update(|x| if let Some(x) = x { x.sel = (x.sel + 1).min(x.items.len() - 1) });
+                    return;
+                }
+                "ArrowUp" => {
+                    ev.prevent_default();
+                    ed.mention.update(|x| if let Some(x) = x { x.sel = x.sel.saturating_sub(1) });
+                    return;
+                }
+                "Enter" | "Tab" => {
+                    ev.prevent_default();
+                    if let Some(item) = m.items.get(m.sel).cloned() {
+                        insert_mention(ed, &m, &item);
+                    }
+                    return;
+                }
+                "Escape" => {
+                    ed.mention.set(None);
+                    return;
+                }
+                _ => {}
+            }
+        }
         // slash menu navigation
         if let Some(s) = ed.slash.get_untracked().filter(|s| s.block == id) {
             let items = slash_filtered(&s.filter);
@@ -873,9 +1304,50 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
         }
     };
     let on_paste = move |ev: web_sys::ClipboardEvent| {
-        let Some(text) = ev.clipboard_data().and_then(|d| d.get_data("text/plain").ok()) else { return };
-        ev.prevent_default();
         let id = idv.get_value();
+        let Some(data) = ev.clipboard_data() else { return };
+        // pasted images (screenshots, copied pictures) are uploaded as image blocks
+        if let Some(files) = data.files() {
+            let images: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).filter(|f| f.type_().starts_with("image/")).collect();
+            if !images.is_empty() {
+                ev.prevent_default();
+                let after = id.clone();
+                spawn(async move {
+                    let mut cur = after;
+                    for f in images {
+                        let name = if f.name().is_empty() { "pasted-image.png".to_string() } else { f.name() };
+                        let m = api::upload(&f, &name, &f.type_(), None).await?;
+                        cur = ed.insert_after(Some(&cur), "image", "", json!({"media_id": m.id, "caption": ""}));
+                    }
+                    Ok(())
+                });
+                return;
+            }
+        }
+        // a table from a spreadsheet or web page becomes a table block
+        let html = data.get_data("text/html").unwrap_or_default();
+        let plain = data.get_data("text/plain").unwrap_or_default();
+        if let Some(rows) = table_from_html(&html).or_else(|| table_from_tsv(&plain)) {
+            ev.prevent_default();
+            ed.flush(&id);
+            let empty = ed.get(&id).is_some_and(|b| text::strip_html(&b.text).trim().is_empty() && b.kind == "p");
+            let props = json!({"rows": rows, "header": true});
+            let tid = if empty {
+                let mut b = ed.get(&id).unwrap();
+                b.kind = "table".into();
+                b.text = String::new();
+                b.props = props;
+                ed.upsert(b.clone());
+                b.id
+            } else {
+                ed.insert_after(Some(&id), "table", "", props)
+            };
+            let n = ed.insert_after(Some(&tid), "p", "", json!({}));
+            ed.focus(&n, false);
+            return;
+        }
+        let text = plain;
+        ev.prevent_default();
         let trimmed = text.trim();
         let is_url = (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && !trimmed.contains(char::is_whitespace);
         let cur_empty = ed.get(&id).map(|b| text::strip_html(&b.text).trim().is_empty()).unwrap_or(false);
@@ -894,6 +1366,32 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
                 Ok(())
             });
             return;
+        }
+        let looks_markdown = text.lines().count() > 1 && text.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("# ") || t.starts_with("## ") || t.starts_with("- ") || t.starts_with("* ") || t.starts_with("> ") || t.starts_with("[ ] ") || t.starts_with("1. ")
+        });
+        if looks_markdown && cur_empty {
+            // turn the empty block into the first line, then add the rest below
+            let blocks = lines_to_blocks(&text);
+            if let (Some((k, h, props)), Some(mut b)) = (blocks.first().cloned(), ed.get(&id)) {
+                let ind = outline::indent(&b);
+                b.kind = k;
+                b.text = h.clone();
+                b.props = props;
+                outline::set_indent(&mut b.props, ind);
+                ed.upsert(b);
+                if let Some(el) = el_ref.get_untracked() {
+                    let el: HtmlElement = el.into();
+                    el.set_inner_html(&h);
+                }
+                let mut cur = id.clone();
+                for (k, h, p) in blocks.into_iter().skip(1) {
+                    cur = ed.insert_after(Some(&cur), &k, &h, p);
+                }
+                ed.focus(&cur, true);
+                return;
+            }
         }
         let mut lines = text.lines();
         if let Some(first) = lines.next() {
@@ -1000,6 +1498,180 @@ fn TextBlock(ed: Ed, id: String, kind: String, can_edit: bool, data: Memo<Option
     wrap
 }
 
+// ------------------------------------------------------------------ paste helpers
+
+/// Rows of the first <table> in pasted HTML (spreadsheets and web pages put one there).
+fn table_from_html(html: &str) -> Option<Vec<Vec<String>>> {
+    if !html.to_lowercase().contains("<table") {
+        return None;
+    }
+    let holder = document().create_element("div").ok()?;
+    holder.set_inner_html(html);
+    let table = holder.query_selector("table").ok()??;
+    let rows = table.query_selector_all("tr").ok()?;
+    let mut out = vec![];
+    for i in 0..rows.length() {
+        let tr: web_sys::Element = rows.get(i)?.dyn_into().ok()?;
+        let cells = tr.query_selector_all("th, td").ok()?;
+        let row: Vec<String> = (0..cells.length())
+            .filter_map(|j| cells.get(j))
+            .map(|c| c.text_content().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        if !row.is_empty() {
+            out.push(row);
+        }
+    }
+    (out.len() >= 1 && out.iter().any(|r| r.len() > 1)).then_some(out)
+}
+
+/// Tab-separated lines (copied cells) as rows.
+fn table_from_tsv(text: &str) -> Option<Vec<Vec<String>>> {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    if lines.len() < 2 || !lines.iter().all(|l| l.contains('\t')) {
+        return None;
+    }
+    Some(lines.iter().map(|l| l.split('\t').map(|c| c.trim().to_string()).collect()).collect())
+}
+
+// ------------------------------------------------------------------ mentions
+
+/// Look for "@query" or "[[query" at the end of the typed text and open (or update) the
+/// picker; close it otherwise.
+fn detect_mention(ed: Ed, block: &str, plain: &str) {
+    let text = plain.replace('\u{a0}', " ");
+    let text = text.trim_end_matches('\n');
+    let found = if let Some(i) = text.rfind("[[") {
+        let q = &text[i + 2..];
+        (!q.contains("]]") && q.chars().count() <= 40).then(|| ("[[", q.to_string()))
+    } else {
+        None
+    }
+    .or_else(|| {
+        let i = text.rfind('@')?;
+        let q = &text[i + 1..];
+        let starts_word = i == 0 || text[..i].ends_with(char::is_whitespace);
+        (starts_word && !q.contains(char::is_whitespace) && q.chars().count() <= 30).then(|| ("@", q.to_string()))
+    });
+    let Some((trigger, query)) = found else {
+        if ed.mention.get_untracked().is_some() {
+            ed.mention.set(None);
+        }
+        return;
+    };
+    if ed.mention.get_untracked().is_some_and(|m| m.block == block && m.query == query && m.trigger == trigger) {
+        return;
+    }
+    let (x, y) = caret_rect().unwrap_or((0.0, 0.0));
+    let items = local_mentions(trigger, &query);
+    ed.mention.set(Some(MentionState { block: block.into(), trigger: trigger.into(), query: query.clone(), x, y, sel: 0, items }));
+    // pages come from search; ignore answers for a query that's no longer current
+    let block = block.to_string();
+    spawn(async move {
+        let url = if query.is_empty() { "/api/favorites".to_string() } else { format!("/api/search?q={}", api::enc(&query)) };
+        let pages: Vec<(String, String, String)> = if query.is_empty() {
+            api::get::<Vec<PageMeta>>(&url).await.unwrap_or_default().into_iter().map(|p| (p.id.clone(), p.title.clone(), page_icon(&p))).collect()
+        } else {
+            api::get::<Vec<SearchHit>>(&url).await.unwrap_or_default().into_iter().map(|h| (h.page_id, h.title, kind_icon(&h.kind).to_string())).collect()
+        };
+        ed.mention.update(|m| {
+            let Some(m) = m.as_mut().filter(|m| m.block == block && m.query == query) else { return };
+            let page_items = pages.into_iter().take(6).map(|(id, title, icon)| MentionItem {
+                html: format!("<a href=\"#/page/{id}\">{} {}</a>", icon, text::escape_html(&title)),
+                icon,
+                hint: "Page".into(),
+                label: title,
+            });
+            // pages first for [[, after people and dates for @
+            let mut all: Vec<MentionItem> = if m.trigger == "[[" { page_items.collect() } else { m.items.iter().cloned().chain(page_items).collect() };
+            all.dedup_by(|a, b| a.html == b.html);
+            m.items = all;
+            m.sel = m.sel.min(m.items.len().saturating_sub(1));
+        });
+        Ok(())
+    });
+}
+
+/// People and dates (no server round trip). Pages are added once search answers.
+fn local_mentions(trigger: &str, query: &str) -> Vec<MentionItem> {
+    if trigger == "[[" {
+        return vec![];
+    }
+    let q = query.to_lowercase();
+    let day = |offset: f64| {
+        let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(js_sys::Date::now() + offset * 86_400_000.0));
+        let iso = format!("{:04}-{:02}-{:02}", d.get_full_year(), d.get_month() + 1, d.get_date());
+        (iso, short_day(d.get_time() as i64))
+    };
+    let mut out = vec![];
+    for (word, off) in [("today", 0.0), ("tomorrow", 1.0), ("yesterday", -1.0)] {
+        if q.is_empty() || word.starts_with(&q) {
+            let (iso, label) = day(off);
+            out.push(MentionItem {
+                icon: "📅".into(),
+                label: format!("{}{} — {label}", word[..1].to_uppercase(), &word[1..]),
+                hint: "Date".into(),
+                html: format!("<span data-mention=\"date:{iso}\">📅 {label}</span>"),
+            });
+        }
+    }
+    for u in ctx().users.get_untracked() {
+        if q.is_empty() || u.name.to_lowercase().contains(&q) || u.handle.to_lowercase().starts_with(&q) {
+            out.push(MentionItem {
+                icon: "👤".into(),
+                label: u.name.clone(),
+                hint: format!("@{}", u.handle),
+                html: format!("<span data-mention=\"{}\">@{}</span>", text::escape_html(&u.handle), text::escape_html(&u.name)),
+            });
+        }
+    }
+    out.truncate(6);
+    out
+}
+
+/// Replace the typed "@query" / "[[query" with the chosen mention.
+fn insert_mention(ed: Ed, m: &MentionState, item: &MentionItem) {
+    ed.mention.set(None);
+    let Some(el) = document().get_element_by_id(&format!("e-{}", m.block)).and_then(|e| e.dyn_into::<HtmlElement>().ok()) else { return };
+    let html = el.inner_html();
+    let typed = format!("{}{}", if m.trigger == "[[" { "[[" } else { "@" }, text::escape_html(&m.query));
+    let Some(i) = html.rfind(&typed) else { return };
+    let new_html = format!("{}{}&nbsp;{}", &html[..i], item.html, &html[i + typed.len()..]);
+    el.set_inner_html(&new_html);
+    ed.edit_text(&m.block, clean_html(&new_html));
+    ed.flush(&m.block);
+    place_caret(&el, true);
+}
+
+#[component]
+fn MentionMenu(ed: Ed) -> impl IntoView {
+    view! {
+        {move || ed.mention.get().map(|m| {
+            let top = (m.y + 6.0).min(window().inner_height().ok().and_then(|h| h.as_f64()).unwrap_or(800.0) - 300.0).max(8.0);
+            let mstate = m.clone();
+            view! {
+                <div class="slash-menu mention-menu" role="listbox" style=format!("left:{}px;top:{}px", m.x, top) on:mousedown=|ev| ev.prevent_default()>
+                    <div class="label-sm slash-section">{if m.trigger == "[[" { "Link to a page" } else { "Mention a person, page or date" }}</div>
+                    {if m.items.is_empty() {
+                        view! { <div class="empty sm">{if m.query.is_empty() { "Keep typing to search pages…" } else { "Searching…" }}</div> }.into_any()
+                    } else {
+                        m.items.iter().cloned().enumerate().map(|(i, it)| {
+                            let (st, it2) = (mstate.clone(), it.clone());
+                            view! {
+                                <button class="slash-item" role="option" aria-selected=(m.sel == i).to_string() class:selected=m.sel == i
+                                    on:mouseenter=move |_| ed.mention.update(|x| if let Some(x) = x { x.sel = i })
+                                    on:click=move |_| insert_mention(ed, &st, &it2)>
+                                    <span class="slash-icon">{it.icon.clone()}</span>
+                                    <span class="grow"><div class="truncate">{it.label.clone()}</div><div class="muted xs">{it.hint.clone()}</div></span>
+                                </button>
+                            }
+                        }).collect_view().into_any()
+                    }}
+                </div>
+            }
+        })}
+    }
+}
+
 #[component]
 fn SlashMenu(ed: Ed) -> impl IntoView {
     view! {
@@ -1010,13 +1682,16 @@ fn SlashMenu(ed: Ed) -> impl IntoView {
                 return view! { <div class="slash-menu" style=format!("left:{}px;top:{}px", s.x, top)><div class="empty sm">"No matching blocks"</div></div> }.into_any();
             }
             view! {
-                <div class="slash-menu" style=format!("left:{}px;top:{}px", s.x, top) on:mousedown=|ev| ev.prevent_default()>
-                    <div class="label-sm">"Blocks"</div>
-                    {items.into_iter().enumerate().map(|(i, it)| {
+                <div class="slash-menu" role="listbox" style=format!("left:{}px;top:{}px", s.x, top) on:mousedown=|ev| ev.prevent_default()>
+                    {slash_entries(&s.filter).into_iter().enumerate().map(|(i, (section, it))| {
                         let block = s.block.clone();
                         let key = it.key;
+                        let first_of_section = i == 0 || slash_entries(&s.filter).get(i - 1).map(|e| e.0) != Some(section);
                         view! {
-                            <button class="slash-item" class:selected=s.sel == i on:click=move |_| {
+                            {first_of_section.then(|| view! { <div class="label-sm slash-section">{section}</div> })}
+                            <button class="slash-item" role="option" aria-selected=(s.sel == i).to_string() class:selected=s.sel == i
+                                on:mouseenter=move |_| ed.slash.update(|x| if let Some(x) = x { x.sel = i })
+                                on:click=move |_| {
                                 if let Some(el) = document().get_element_by_id(&format!("e-{block}")).and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
                                     ed.edit_text(&block, clean_html(&el.inner_html()));
                                 }

@@ -87,14 +87,19 @@ pub fn CommentsPanel(
     view! {
         <div class="panel-head">
             <h3>"Comments"</h3>
-            <span class="chip xs">{move || counts.get().0}" open"</span>
             <div class="grow"></div>
-            <button class="icon-btn" on:click=move |_| on_close.run(())><Icon name="x"/></button>
-        </div>
-        <div class="filter-chips">
-            {[("open", "Open"), ("resolved", "Resolved"), ("all", "All"), ("mine", "Involving me"), ("assigned", "Assigned to me"), ("inline", "Inline"), ("page", "Page")].into_iter().map(|(k, l)| view! {
-                <button class="chip-btn" class:active=move || filter.get() == k on:click=move |_| filter.set(k.into())>{l}</button>
-            }).collect_view()}
+            // One compact filter instead of a row of chips, so the comment box comes first.
+            <select class="input sm comment-filter" aria-label="Show comments" prop:value=move || filter.get() on:change=move |ev| filter.set(event_target_value(&ev))>
+                {move || {
+                    let (open, resolved) = counts.get();
+                    [("open", format!("Open ({open})")), ("resolved", format!("Resolved ({resolved})")), ("all", "All".to_string()), ("mine", "Involving me".to_string()),
+                     ("assigned", "Assigned to me".to_string()), ("inline", "On text".to_string()), ("page", "On the page".to_string())]
+                        .into_iter()
+                        .map(|(k, l)| view! { <option value=k selected=move || filter.get() == k>{l}</option> })
+                        .collect_view()
+                }}
+            </select>
+            <button class="icon-btn" aria-label="Close comments" on:click=move |_| on_close.run(())><Icon name="x"/></button>
         </div>
         {can_comment.then(|| view! {
             {move || pending.get().map(|(block, quote)| view! {
@@ -114,7 +119,13 @@ pub fn CommentsPanel(
         <div class="comment-list">
             {move || match list.get() {
                 None => view! { <div class="skeleton"></div> }.into_any(),
-                Some(_) if visible.get().is_empty() => view! { <div class="empty sm">"No comments here."</div> }.into_any(),
+                Some(_) if visible.get().is_empty() => view! {
+                    <div class="empty sm">{move || match filter.get().as_str() {
+                        "open" if counts.get().1 > 0 => "No open comments. Resolved ones are under “Resolved”.",
+                        "open" => "No comments yet. Start the conversation above, or select text in the page to comment on it.",
+                        _ => "No comments match this filter.",
+                    }}</div>
+                }.into_any(),
                 Some(_) => visible.get().into_iter().map(|(t, replies)| view! {
                     <Thread top=t replies=replies page_id=pid.get_value() can_comment=can_comment focus=focus changed=changed/>
                 }).collect_view().into_any(),

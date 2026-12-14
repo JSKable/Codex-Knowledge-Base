@@ -87,7 +87,7 @@ async function login(browser, email, pw) {
   const hb = await g.evaluate(async () => { const t = localStorage.getItem('codex.token'); const h = await (await fetch('/api/search?q=handbook', { headers: { Authorization: 'Bearer ' + t } })).json(); return h[0].page_id; });
   await g.goto(B + '#/page/' + hb);
   await g.waitForSelector('.page-head');
-  await g.click('button[title=Comments]');
+  await g.click('button[aria-label=Comments]');
   await g.fill('.comment-compose textarea', 'Looks great @ada — can we add the rollback steps?');
   await g.click('.comment-compose button:has-text("Send")');
   await g.waitForSelector('.thread');
@@ -108,7 +108,7 @@ async function login(browser, email, pw) {
   // notifications for ada
   await a.goto(B + '#/');
   await a.waitForTimeout(500);
-  await a.click('.topbar button[title=Notifications]').catch(() => {});
+  await a.click('.topbar button[aria-label^=Notifications]').catch(() => {});
   await shot(a, '29-notifs');
   // light theme
   await a.evaluate(() => { localStorage.setItem('codex.theme', 'light'); });

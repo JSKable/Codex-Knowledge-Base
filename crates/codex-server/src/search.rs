@@ -197,16 +197,46 @@ fn fts_query(q: &str) -> String {
 }
 
 pub fn snippet_for(body: &str, q: &str) -> String {
+    const LEN: usize = 200;
     let terms: Vec<String> = tokens(q).into_iter().filter(|w| !is_stopword(w)).collect();
     let idx = terms.iter().filter_map(|t| codex_core::text::find_ignore_case(body, t).map(|m| m.0)).min().unwrap_or(0);
-    let start = body[..idx].char_indices().rev().nth(60).map(|(i, _)| i).unwrap_or(0);
-    let snippet: String = body[start..].chars().take(200).collect();
-    let snippet = snippet.replace('\n', " · ");
-    if start > 0 {
-        format!("…{snippet}")
-    } else {
-        snippet
+    // Start at the beginning of the block (line) that matched; deep into a long block,
+    // start at a word about 60 characters before the match instead.
+    let line_start = body[..idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut start = line_start;
+    let mut cut_front = false;
+    if body[line_start..idx].chars().count() > 100 {
+        let near = body[..idx].char_indices().rev().nth(60).map(|(i, _)| i).unwrap_or(line_start);
+        start = body[near..idx]
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(w, c)| near + w + c.len_utf8())
+            .unwrap_or(near);
+        cut_front = true;
     }
+    // Blocks read as sentences, not as fragments glued with separators.
+    let mut text = String::new();
+    for (i, line) in body[start..].split('\n').map(str::trim).filter(|l| !l.is_empty()).enumerate() {
+        if i > 0 {
+            if !text.ends_with(['.', '!', '?', ':', ';']) {
+                text.push('.');
+            }
+            text.push(' ');
+        }
+        text.push_str(line);
+        if text.chars().count() >= LEN {
+            break;
+        }
+    }
+    let mut out: String = text.chars().take(LEN).collect();
+    let cut_back = text.chars().count() > LEN;
+    if cut_back {
+        if let Some(w) = out.rfind(char::is_whitespace) {
+            out.truncate(w);
+        }
+        out = out.trim_end_matches(|c: char| c.is_ascii_punctuation()).to_string();
+    }
+    format!("{}{out}{}", if cut_front { "…" } else { "" }, if cut_back { "…" } else { "" })
 }
 
 /// Core search used by the API and the AI retriever.

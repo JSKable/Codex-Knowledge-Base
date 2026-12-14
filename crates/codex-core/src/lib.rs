@@ -539,6 +539,9 @@ pub struct ShareLink {
     pub expires_at: i64,
     pub include_children: bool,
     pub views: i64,
+    /// Name of the person who created the link.
+    #[serde(default)]
+    pub created_by: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

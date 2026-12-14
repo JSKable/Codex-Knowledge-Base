@@ -184,11 +184,18 @@ pub fn ShareDialog(page: PageFull, on_close: Callback<()>) -> impl IntoView {
                                     let expired = l.expires_at > 0 && l.expires_at < now_ms();
                                     view! {
                                         <div class="link-row" class:expired=expired>
-                                            <Icon name="link" size=14/>
-                                            <code class="grow truncate">{url.clone()}</code>
-                                            <span class="muted xs">{format!("{} views · {}", l.views, if expired { "expired".to_string() } else if l.expires_at > 0 { format!("expires {}", fmt_date(l.expires_at)) } else { "no expiry".into() })}</span>
-                                            <button class="icon-btn" title="Copy" on:click=move |_| { copy_text(&url2); ctx().ok("Copied"); }><Icon name="link" size=14/></button>
-                                            <button class="icon-btn danger" title="Revoke" on:click=move |_| revoke(tok.clone())><Icon name="trash" size=14/></button>
+                                            <Icon name="globe" size=16/>
+                                            <div class="grow link-main">
+                                                <code class="truncate" title=url.clone()>{url.clone()}</code>
+                                                <span class="muted xs">
+                                                    {(!l.created_by.is_empty()).then(|| format!("By {} · ", l.created_by))}
+                                                    {match l.views { 0 => "No views yet".to_string(), 1 => "1 view".to_string(), n => format!("{n} views") }}
+                                                    {format!(" · {}", if expired { "Expired".to_string() } else if l.expires_at > 0 { format!("expires {}", short_day(l.expires_at)) } else { "never expires".into() })}
+                                                    {l.include_children.then_some(" · includes child pages")}
+                                                </span>
+                                            </div>
+                                            {(!expired).then(|| view! { <button class="btn sm" on:click=move |_| { copy_text(&url2); ctx().ok("Link copied"); }><Icon name="link" size=14/>"Copy"</button> })}
+                                            <button class="btn sm ghost danger" on:click=move |_| revoke(tok.clone())>{if expired { "Remove" } else { "Revoke" }}</button>
                                         </div>
                                     }
                                 }).collect_view()}

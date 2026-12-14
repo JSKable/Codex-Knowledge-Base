@@ -79,9 +79,21 @@ fn act(st: &S, conn: &Connection, rule: &Rule, page: &PageMeta, actor: &str) -> 
                         .unwrap_or_default(),
                     other => mentioned_users(conn, &format!("@{}", other.trim_start_matches('@'))),
                 };
+                // Say what happened to which page; the rule is the "why", in the body.
+                let what = match rule.trigger.as_str() {
+                    "page_created" => "New page",
+                    "page_updated" => "Updated",
+                    "page_published" => "Published",
+                    "comment_added" => "New comment on",
+                    "label_added" => "Labeled",
+                    "row_created" => "New row in",
+                    _ => "Reminder:",
+                };
+                let title = format!("{what} “{}”", page.title);
+                let body = format!("From the automation “{}”", rule.name);
                 for t in &targets {
                     if t != actor || rule.trigger == "schedule" {
-                        notify(conn, t, "automation", &format!("⚡ {}: {}", rule.name, page.title), &rule.source_text, &link);
+                        notify(conn, t, "automation", &title, &body, &link);
                     }
                 }
                 did.push(format!("notified {}", targets.len()));

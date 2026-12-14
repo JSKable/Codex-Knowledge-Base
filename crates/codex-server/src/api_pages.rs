@@ -801,7 +801,8 @@ pub async fn shares(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<V
     let conn = st.db();
     require_view(&conn, &a.user, &id)?;
     let mut stmt = conn.prepare(
-        "SELECT token,page_id,created_at,expires_at,include_children,views FROM share_links WHERE page_id=?1 ORDER BY created_at DESC",
+        "SELECT s.token,s.page_id,s.created_at,s.expires_at,s.include_children,s.views,COALESCE(u.name,'') FROM share_links s
+         LEFT JOIN users u ON u.id=s.created_by WHERE s.page_id=?1 ORDER BY s.created_at DESC",
     )?;
     let rows = stmt
         .query_map([&id], |r| {
@@ -812,6 +813,7 @@ pub async fn shares(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<V
                 expires_at: r.get(3)?,
                 include_children: r.get::<_, i64>(4)? != 0,
                 views: r.get(5)?,
+                created_by: r.get(6)?,
             })
         })?
         .filter_map(|x| x.ok())
@@ -839,6 +841,7 @@ pub async fn create_share(State(st): State<S>, a: Auth, Path(id): Path<String>, 
         expires_at: now + days * 86_400_000,
         include_children: n.include_children.unwrap_or(false),
         views: 0,
+        created_by: a.user.name.clone(),
     };
     conn.execute(
         "INSERT INTO share_links(token,page_id,created_by,created_at,expires_at,include_children) VALUES(?1,?2,?3,?4,?5,?6)",

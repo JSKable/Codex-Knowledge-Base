@@ -132,8 +132,14 @@ pub async fn notifications(State(st): State<S>, a: Auth) -> R<Vec<Notification>>
     Ok(Json(rows))
 }
 
-pub async fn mark_read(State(st): State<S>, a: Auth) -> R<Value> {
-    st.db().execute("UPDATE notifications SET read=1 WHERE user_id=?1", [&a.user.id])?;
+/// Mark notifications as read: one (`{"id": …}`) or, with no id, all of them.
+pub async fn mark_read(State(st): State<S>, a: Auth, body: Option<Json<Value>>) -> R<Value> {
+    let id = body.as_ref().and_then(|b| b.get("id")).and_then(|v| v.as_str()).map(str::to_string);
+    let conn = st.db();
+    match id {
+        Some(id) => conn.execute("UPDATE notifications SET read=1 WHERE user_id=?1 AND id=?2", rusqlite::params![a.user.id, id])?,
+        None => conn.execute("UPDATE notifications SET read=1 WHERE user_id=?1", [&a.user.id])?,
+    };
     ok()
 }
 

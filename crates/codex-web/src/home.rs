@@ -62,39 +62,35 @@ pub fn Home() -> impl IntoView {
             <div class="hero">
                 <div>
                     <h1 class="hero-title">{move || format!("{}, {}", greeting(), c.user.get().map(|u| u.name.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default())}</h1>
-                    <p class="muted">"Here's what's happening across your workspace."</p>
+                    <p class="muted">"Your drafts, pinned pages and what changed across the workspace."</p>
                 </div>
                 <div class="hero-actions">
-                    <button class="btn primary" on:click=quick("page")><Icon name="plus"/>"New"</button>
-                    <Show when=move || ctx().ai_enabled()>
-                        <button class="btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/>"Ask AI"</button>
-                    </Show>
+                    <button class="btn primary" on:click=quick("page")><Icon name="plus"/>"New page"</button>
                 </div>
             </div>
             {move || data.get().map(|d| {
                 let d2 = d.clone();
                 view! {
                     {d.announcements.iter().filter(|a| a.pinned || a.severity == "critical").take(2).cloned().map(|a| view! { <AnnouncementBanner a=a/> }).collect_view()}
+                    <GetStarted data=d.clone()/>
                     <div class="dash-grid">
-                        <section class="card">
+                        // Only sections with something in them; an empty dashboard is the
+                        // Get started card above.
+                        {(!d.drafts.is_empty()).then(|| view! { <section class="card">
                             <div class="card-head"><h3><Icon name="edit"/>"Your drafts & live docs"</h3></div>
-                            {if d.drafts.is_empty() { view! { <div class="empty sm">"Nothing in progress. Start something new!"</div> }.into_any() }
-                             else { d.drafts.into_iter().map(|p| view! { <PageLink page=p/> }).collect_view().into_any() }}
-                        </section>
-                        <section class="card">
+                            {d.drafts.clone().into_iter().map(|p| view! { <PageLink page=p/> }).collect_view()}
+                        </section> })}
+                        {(!d.starred.is_empty()).then(|| view! { <section class="card">
                             <div class="card-head"><h3><Icon name="star"/>"Pinned"</h3></div>
-                            {if d.starred.is_empty() { view! { <div class="empty sm">"Star pages to pin them here."</div> }.into_any() }
-                             else { d.starred.into_iter().map(|p| view! { <PageLink page=p/> }).collect_view().into_any() }}
-                        </section>
-                        <section class="card">
+                            {d.starred.clone().into_iter().map(|p| view! { <PageLink page=p/> }).collect_view()}
+                        </section> })}
+                        {(!d.recent.is_empty()).then(|| view! { <section class="card">
                             <div class="card-head"><h3><Icon name="eye"/>"Recently viewed"</h3></div>
-                            {if d.recent.is_empty() { view! { <div class="empty sm">"Pages you visit show up here."</div> }.into_any() }
-                             else { d.recent.into_iter().map(|p| view! { <PageLink page=p/> }).collect_view().into_any() }}
-                        </section>
-                        <section class="card">
+                            {d.recent.clone().into_iter().map(|p| view! { <PageLink page=p/> }).collect_view()}
+                        </section> })}
+                        {(!d2.followups.is_empty()).then(|| view! { <section class="card">
                             <div class="card-head"><h3><Icon name="check"/>"Your follow-ups"</h3></div>
-                            {if d2.followups.is_empty() { view! { <div class="empty sm">"No assigned follow-ups. 🎉"</div> }.into_any() }
-                             else { d2.followups.iter().cloned().map(|f| {
+                            { d2.followups.iter().cloned().map(|f| {
                                  let id = f.id.clone();
                                  let done = RwSignal::new(f.done);
                                  view! {
@@ -111,19 +107,12 @@ pub fn Home() -> impl IntoView {
                                         </a>
                                     </div>
                                  }
-                             }).collect_view().into_any() }}
-                        </section>
+                             }).collect_view() }
+                        </section> })}
                         <section class="card span-2">
                             <div class="card-head"><h3><Icon name="activity"/>"Activity"</h3></div>
                             <div class="feed">
-                                {d2.feed.iter().cloned().map(|a| view! {
-                                    <a class="feed-item" href=format!("#/page/{}", a.page_id)>
-                                        <span class="feed-dot"></span>
-                                        <span class="grow"><b>{a.who.clone()}</b>" "{a.action.clone()}" "<span class="feed-title">{kind_icon(&a.kind)}" "{a.title.clone()}</span>
-                                            <span class="muted">" in "{a.space_name.clone()}</span></span>
-                                        <span class="muted xs nowrap">{ago(a.at)}</span>
-                                    </a>
-                                }).collect_view()}
+                                {group_feed(d2.feed.clone()).into_iter().map(|g| view! { <FeedGroup group=g/> }).collect_view()}
                             </div>
                         </section>
                     </div>
@@ -132,6 +121,114 @@ pub fn Home() -> impl IntoView {
             <Show when=move || data.get().is_none()><div class="skeleton-grid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div></Show>
         </div>
     }
+}
+
+/// Consecutive feed entries by the same person doing the same thing within an hour,
+/// shown as one line ("Ada created 8 pages") that expands.
+fn group_feed(feed: Vec<Activity>) -> Vec<Vec<Activity>> {
+    let mut out: Vec<Vec<Activity>> = vec![];
+    for a in feed {
+        match out.last_mut() {
+            Some(g) if g[0].who == a.who && g[0].action == a.action && (g[0].at - a.at).abs() < 3_600_000 => g.push(a),
+            _ => out.push(vec![a]),
+        }
+    }
+    out
+}
+
+#[component]
+fn FeedGroup(group: Vec<Activity>) -> impl IntoView {
+    let c = ctx();
+    let first = group[0].clone();
+    let color = c.users.get_untracked().into_iter().find(|u| u.name == first.who).map(|u| u.color).unwrap_or_else(|| "#7c5cff".into());
+    let item = |a: Activity| view! {
+        <a class="feed-item sub" href=format!("#/page/{}", a.page_id)>
+            <span class="feed-title">{kind_icon(&a.kind)}" "{a.title.clone()}</span>
+            <span class="muted">" in "{a.space_name.clone()}</span>
+        </a>
+    };
+    if group.len() == 1 {
+        return view! {
+            <a class="feed-item" href=format!("#/page/{}", first.page_id)>
+                <Avatar name=first.who.clone() color=color size=22/>
+                <span class="grow"><b>{first.who.clone()}</b>" "{first.action.clone()}" "<span class="feed-title">{kind_icon(&first.kind)}" "{first.title.clone()}</span>
+                    <span class="muted">" in "{first.space_name.clone()}</span></span>
+                <span class="muted xs nowrap">{ago(first.at)}</span>
+            </a>
+        }
+        .into_any();
+    }
+    let open = RwSignal::new(false);
+    let n = group.len();
+    let noun = if group.iter().all(|a| a.kind == group[0].kind) { kind_label(&group[0].kind).to_lowercase() + "s" } else { "pages".into() };
+    view! {
+        <div class="feed-group">
+            <button class="feed-item" aria-expanded=move || open.get().to_string() on:click=move |_| open.update(|o| *o = !*o)>
+                <Avatar name=first.who.clone() color=color size=22/>
+                <span class="grow"><b>{first.who.clone()}</b>" "{first.action.clone()}" "{format!("{n} {noun}")}
+                    <span class="muted">{move || if open.get() { " · hide".to_string() } else { " · show all".to_string() }}</span></span>
+                <span class="muted xs nowrap">{ago(first.at)}</span>
+            </button>
+            <Show when=move || open.get()>
+                <div class="feed-sub">{group.clone().into_iter().map(item).collect_view()}</div>
+            </Show>
+        </div>
+    }
+    .into_any()
+}
+
+/// First-run checklist, shown until each step is done or it is dismissed.
+#[component]
+fn GetStarted(data: HomeData) -> impl IntoView {
+    let c = ctx();
+    let dismissed = RwSignal::new(api::store_get("codex.getstarted.hidden").is_some());
+    let tried_search = api::store_get("codex.tried.search").is_some();
+    let is_admin = c.user.get_untracked().map(|u| u.is_admin()).unwrap_or(false);
+    let others = c.users.get_untracked().len() > 1;
+    let made_page = !data.drafts.is_empty() || data.feed.iter().any(|a| Some(&a.who) == c.user.get_untracked().map(|u| u.name).as_ref() && a.action == "created");
+    let steps: Vec<(bool, &'static str, &'static str, &'static str)> = vec![
+        (made_page, "Create a page", "Use New page, or the + next to a space in the sidebar.", "new"),
+        (!data.starred.is_empty(), "Star a page", "Starred pages are pinned here and in the sidebar.", "star"),
+        (tried_search, "Search with ⌘K", "Find any page, or ask a question about your docs.", "search"),
+        (!is_admin || others, "Invite your team", "Add people so you can write together.", "invite"),
+    ];
+    let done = steps.iter().filter(|s| s.0).count();
+    let total = steps.len();
+    if done == total {
+        return ().into_any();
+    }
+    let first_space = move || c.spaces.get_untracked().into_iter().find(|s| s.my_role == "admin" || s.my_role == "editor").map(|s| s.id);
+    view! {
+        <Show when=move || !dismissed.get()>
+            <section class="card get-started">
+                <div class="card-head">
+                    <h3>"Get started"</h3>
+                    <span class="muted sm">{format!("{done} of {total} done")}</span>
+                    <div class="grow"></div>
+                    <button class="link-btn xs" on:click=move |_| { api::store_set("codex.getstarted.hidden", "1"); dismissed.set(true); }>"Hide"</button>
+                </div>
+                <div class="progress"><div style=format!("width:{}%", done * 100 / total)></div></div>
+                <div class="steps">
+                    {steps.iter().map(|(ok, title, hint, action)| {
+                        let action = *action;
+                        let go = move |_| match action {
+                            "new" => if let Some(s) = first_space() { c.new_page.set(Some((s, None))) },
+                            "search" => c.palette.set(true),
+                            "invite" => navigate("/admin/users"),
+                            _ => navigate("/portal"),
+                        };
+                        view! {
+                            <button class="step" class:done=*ok on:click=go>
+                                <span class="step-check">{if *ok { "✓" } else { "" }}</span>
+                                <span class="grow"><b>{*title}</b><span class="muted sm">{*hint}</span></span>
+                            </button>
+                        }
+                    }).collect_view()}
+                </div>
+            </section>
+        </Show>
+    }
+    .into_any()
 }
 
 #[component]
@@ -167,7 +264,7 @@ pub fn Portal() -> impl IntoView {
             <div class="hero">
                 <div>
                     <h1 class="hero-title">{move || format!("{} portal", c.info.get().name)}</h1>
-                    <p class="muted">"Announcements, notices and the directory of every space."</p>
+                    <p class="muted">"Company-wide announcements, and every space you can join."</p>
                 </div>
                 <Show when=is_admin>
                     <button class="btn primary" on:click=move |_| composing.update(|v| *v = !*v)><Icon name="plus"/>"Announcement"</button>

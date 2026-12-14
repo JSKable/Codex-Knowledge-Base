@@ -36,6 +36,7 @@ pub fn Shell() -> impl IntoView {
                         Route::Admin(tab) => view! { <crate::admin::Admin tab=tab/> }.into_any(),
                         Route::Glossary => view! { <crate::glossary::Glossary/> }.into_any(),
                         Route::Settings => view! { <crate::settings::Settings/> }.into_any(),
+                        Route::Inbox => view! { <crate::inbox::Inbox/> }.into_any(),
                         _ => view! { <crate::home::Home/> }.into_any(),
                     }}
                 </main>
@@ -87,8 +88,11 @@ pub fn Sidebar() -> impl IntoView {
                 <a href="#/" class="brand">
                     <div class="logo-mark">"C"</div>
                     <div class="brand-text">
-                        <div class="brand-name">"Codex"</div>
-                        <div class="brand-org">{move || c.info.get().name}</div>
+                        // The workspace's own name; "Codex" only when it hasn't been named.
+                        <div class="brand-name">{move || c.info.get().name}</div>
+                        <Show when=move || c.info.get().name != "Codex">
+                            <div class="brand-org">"Codex"</div>
+                        </Show>
                     </div>
                 </a>
                 <button class="icon-btn ghost" title="Collapse sidebar" on:click=move |_| c.sidebar_open.set(false)><Icon name="menu"/></button>
@@ -99,9 +103,6 @@ pub fn Sidebar() -> impl IntoView {
             <nav class="nav">
                 <NavItem href="#/" icon="home" label="Home" active=is(|r| matches!(r, Route::Home))/>
                 <NavItem href="#/portal" icon="grid" label="Portal" active=is(|r| matches!(r, Route::Portal))/>
-                <Show when=move || c.ai_enabled()>
-                    <NavItem href="#/ai" icon="sparkles" label="Ask AI" active=is(|r| matches!(r, Route::Ai(_)))/>
-                </Show>
                 <NavItem href="#/glossary" icon="book" label="Glossary" active=is(|r| matches!(r, Route::Glossary))/>
                 <Show when=is_admin>
                     <NavItem href="#/analytics" icon="chart" label="Analytics" active=is(|r| matches!(r, Route::Analytics))/>
@@ -312,11 +313,21 @@ pub fn Topbar() -> impl IntoView {
         menu_open.set(false);
         if notif_open.get_untracked() {
             load_notifs();
-            leptos::task::spawn_local(async move {
-                let _: Result<serde_json::Value, _> = api::post("/api/notifications/read", &()).await;
-                c.unread.set(0);
-            });
         }
+    };
+    let mark_all = move |_| {
+        notifs.update(|l| l.iter_mut().for_each(|n| n.read = true));
+        c.unread.set(0);
+        leptos::task::spawn_local(async move {
+            let _: Result<serde_json::Value, _> = api::post("/api/notifications/read", &serde_json::json!({})).await;
+        });
+    };
+    let mark_one = move |id: String| {
+        notifs.update(|l| l.iter_mut().filter(|n| n.id == id).for_each(|n| n.read = true));
+        c.unread.update(|u| *u = u.saturating_sub(1));
+        leptos::task::spawn_local(async move {
+            let _: Result<serde_json::Value, _> = api::post("/api/notifications/read", &serde_json::json!({ "id": id })).await;
+        });
     };
     let logout = move |_| {
         leptos::task::spawn_local(async move {
@@ -340,11 +351,11 @@ pub fn Topbar() -> impl IntoView {
                 <Show when=move || c.ai_enabled()>
                     <button class="btn ghost sm ai-btn" on:click=move |_| navigate("/ai")><Icon name="sparkles"/><span>"Ask AI"</span></button>
                 </Show>
-                <button class="icon-btn ghost" title="Toggle theme" on:click=move |_| c.theme.update(|t| *t = if t == "dark" { "light".into() } else { "dark".into() })>
+                <button class="icon-btn ghost" data-tip=move || if c.theme.get() == "dark" { "Light theme" } else { "Dark theme" } aria-label="Toggle light and dark theme" on:click=move |_| c.theme.update(|t| *t = if t == "dark" { "light".into() } else { "dark".into() })>
                     {move || if c.theme.get() == "dark" { view! { <Icon name="sun"/> }.into_any() } else { view! { <Icon name="moon"/> }.into_any() }}
                 </button>
                 <div class="pop-anchor">
-                    <button class="icon-btn ghost" title="Notifications" on:click=open_notifs>
+                    <button class="icon-btn ghost" data-tip=move || (!notif_open.get()).then_some("Notifications") aria-label=move || match c.unread.get() { 0 => "Notifications".to_string(), n => format!("Notifications, {n} unread") } on:click=open_notifs>
                         <Icon name="bell"/>
                         <Show when=move || { c.unread.get() > 0 }>
                             <span class="badge">{move || c.unread.get()}</span>
@@ -353,7 +364,13 @@ pub fn Topbar() -> impl IntoView {
                     <Show when=move || notif_open.get()>
                         <div class="backdrop-clear" on:click=move |_| notif_open.set(false)></div>
                         <div class="popover notif-pop">
-                            <div class="popover-head">"Notifications"</div>
+                            <div class="popover-head row">
+                                <span class="grow">"Notifications"</span>
+                                <Show when=move || notifs.get().iter().any(|n| !n.read)>
+                                    <button class="link-btn xs" on:click=mark_all>"Mark all as read"</button>
+                                </Show>
+                                <a class="link-btn xs" href="#/inbox" on:click=move |_| notif_open.set(false)>"See all"</a>
+                            </div>
                             <div class="notif-list">
                                 {move || {
                                     let list = notifs.get();
@@ -362,8 +379,9 @@ pub fn Topbar() -> impl IntoView {
                                     }
                                     list.into_iter().map(|n| {
                                         let link = n.link.clone();
+                                        let (id, unread) = (n.id.clone(), !n.read);
                                         view! {
-                                            <a class="notif" class:unread=!n.read href=link on:click=move |_| notif_open.set(false)>
+                                            <a class="notif" class:unread=unread href=link on:click=move |_| { notif_open.set(false); if unread { mark_one(id.clone()); } }>
                                                 <div class="notif-title">{n.title.clone()}</div>
                                                 {(!n.body.is_empty()).then(|| view! { <div class="notif-body">{n.body.chars().take(140).collect::<String>()}</div> })}
                                                 <div class="notif-time">{ago(n.created_at)}</div>

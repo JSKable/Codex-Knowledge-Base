@@ -40,7 +40,7 @@ fn retrieve(st: &S, user: &User, q: &str, k: usize) -> Retrieved {
     for h in hits {
         let (_, _, body) = search::page_text(&conn, &h.page_id);
         let body: String = body.chars().take(4000).collect();
-        sources.push(AiSource { page_id: h.page_id.clone(), title: h.title.clone(), snippet: h.snippet.clone() });
+        sources.push(AiSource { page_id: h.page_id.clone(), title: h.title.clone(), snippet: h.snippet.clone(), block: None });
         passages.push((h.title, body));
     }
     Retrieved { sources, passages }
@@ -74,73 +74,16 @@ pub async fn run(State(st): State<S>, a: Auth, Json(req): Json<AiReq>) -> R<AiRe
     }
     match req.op.as_str() {
         "ask" | "agent" => {
-            let q = req.prompt.trim();
-            if q.is_empty() {
-                return Err(bad("Ask a question"));
+            let mut plan = plan_ask(&st, &a.user, &req)?;
+            let mut text = None;
+            if claude && !plan.r.passages.is_empty() {
+                text = ai::claude(&st, plan.system, &plan.prompt, 16000).await.ok();
             }
-            let mut r = retrieve(&st, &a.user, q, 6);
-            if req.op == "agent" {
-                // second hop: expand the query with salient terms from the first results
-                let joined = r.passages.iter().map(|p| p.1.clone()).collect::<Vec<_>>().join("\n");
-                let mut freq: Vec<(String, usize)> = vec![];
-                for w in tokens(&joined).into_iter().filter(|w| !is_stopword(w) && w.len() > 4) {
-                    match freq.iter_mut().find(|f| f.0 == w) {
-                        Some(f) => f.1 += 1,
-                        None => freq.push((w, 1)),
-                    }
-                }
-                freq.sort_by(|a, b| b.1.cmp(&a.1));
-                let expanded = format!("{q} {}", freq.iter().take(4).map(|f| f.0.clone()).collect::<Vec<_>>().join(" "));
-                let r2 = retrieve(&st, &a.user, &expanded, 6);
-                for (s, p) in r2.sources.into_iter().zip(r2.passages) {
-                    if !r.sources.iter().any(|x| x.page_id == s.page_id) && r.sources.len() < 10 {
-                        r.sources.push(s);
-                        r.passages.push(p);
-                    }
-                }
-            }
-            let mut answered = false;
-            if claude && !r.passages.is_empty() {
-                let ctx = r
-                    .passages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (t, b))| format!("<source id=\"{}\" title=\"{}\">\n{}\n</source>", i + 1, t, b))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let system = if req.op == "agent" {
-                    "You are a research agent for a company knowledge base. Produce a concise brief: key findings as bullets, then gaps or contradictions, then recommended next steps. Cite sources inline as [n]. Use only the provided sources."
-                } else {
-                    "You answer questions using only the provided knowledge-base sources. Be concise. Cite sources inline as [n]. If the sources don't contain the answer, say so."
-                };
-                if let Ok(t) = ai::claude(&st, system, &format!("{ctx}\n\nQuestion: {q}"), 16000).await {
-                    resp.text = t;
-                    answered = true;
-                }
-            }
-            if !answered {
-                let (text, used) = ai::answer_local(q, &r.passages);
-                resp.text = if req.op == "agent" && !r.passages.is_empty() {
-                    let briefs = r
-                        .passages
-                        .iter()
-                        .enumerate()
-                        .take(5)
-                        .map(|(i, (t, b))| format!("• {t}: {} [{}]", ai::summarize_local(b, 1), i + 1))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    format!("Research brief for “{q}” — reviewed {} pages.\n\nKey findings\n{briefs}\n\n{text}", r.passages.len())
-                } else {
-                    text
-                };
-                if req.op != "agent" {
-                    let keep: Vec<AiSource> = used.iter().filter_map(|i| r.sources.get(*i).cloned()).collect();
-                    if !keep.is_empty() {
-                        r.sources = keep;
-                    }
-                }
-            }
-            resp.sources = r.sources;
+            let text = match text {
+                Some(t) => t,
+                None => local_answer(&mut plan),
+            };
+            resp = finish_ask(&st, plan, text, provider);
         }
         "summarize" => {
             let (title, blocks) = match &req.page_id {
@@ -263,6 +206,204 @@ pub async fn run(State(st): State<S>, a: Auth, Json(req): Json<AiReq>) -> R<AiRe
         _ => return Err(bad("Unknown AI operation")),
     }
     Ok(Json(resp))
+}
+
+pub struct AskPlan {
+    r: Retrieved,
+    system: &'static str,
+    prompt: String,
+    q: String,
+    op: String,
+}
+
+/// Retrieval (plus the agent's second hop) and the Claude prompt for ask / agent.
+pub fn plan_ask(st: &S, user: &User, req: &AiReq) -> Result<AskPlan, AppError> {
+    let q = req.prompt.trim().to_string();
+    if q.is_empty() {
+        return Err(bad("Ask a question"));
+    }
+    // a follow-up like "and who owns it?" needs the earlier question to find anything
+    let history: Vec<&AiTurn> = req.history.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let search_q = match history.last() {
+        Some(t) => format!("{} {q}", t.q),
+        None => q.clone(),
+    };
+    let mut r = retrieve(st, user, &search_q, 6);
+    if req.op == "agent" {
+        // second hop: expand the query with salient terms from the first results
+        let joined = r.passages.iter().map(|p| p.1.clone()).collect::<Vec<_>>().join("\n");
+        let mut freq: Vec<(String, usize)> = vec![];
+        for w in tokens(&joined).into_iter().filter(|w| !is_stopword(w) && w.len() > 4) {
+            match freq.iter_mut().find(|f| f.0 == w) {
+                Some(f) => f.1 += 1,
+                None => freq.push((w, 1)),
+            }
+        }
+        freq.sort_by(|a, b| b.1.cmp(&a.1));
+        let expanded = format!("{q} {}", freq.iter().take(4).map(|f| f.0.clone()).collect::<Vec<_>>().join(" "));
+        let r2 = retrieve(st, user, &expanded, 6);
+        for (s, p) in r2.sources.into_iter().zip(r2.passages) {
+            if !r.sources.iter().any(|x| x.page_id == s.page_id) && r.sources.len() < 10 {
+                r.sources.push(s);
+                r.passages.push(p);
+            }
+        }
+    }
+    let ctx = r.passages.iter().enumerate().map(|(i, (t, b))| format!("<source id=\"{}\" title=\"{}\">\n{}\n</source>", i + 1, t, b)).collect::<Vec<_>>().join("\n");
+    let earlier = if history.is_empty() {
+        String::new()
+    } else {
+        let turns = history.iter().map(|t| format!("Q: {}\nA: {}", t.q, t.a.chars().take(1500).collect::<String>())).collect::<Vec<_>>().join("\n\n");
+        format!("<conversation_so_far>\n{turns}\n</conversation_so_far>\n\n")
+    };
+    let system = if req.op == "agent" {
+        "You are a research agent for a company knowledge base. Produce a concise brief: key findings as bullets, then gaps or contradictions, then recommended next steps. Cite sources inline as [n]. Use only the provided sources."
+    } else {
+        "You answer questions using only the provided knowledge-base sources. Be concise. Cite sources inline as [n]. If the sources don't contain the answer, say so. The question may follow up on the conversation so far."
+    };
+    Ok(AskPlan { prompt: format!("{ctx}\n\n{earlier}Question: {q}"), r, system, q, op: req.op.clone() })
+}
+
+/// The offline answer, built from the retrieved passages.
+pub fn local_answer(plan: &mut AskPlan) -> String {
+    let (q, r) = (&plan.q, &mut plan.r);
+    let (text, used) = ai::answer_local(q, &r.passages);
+    if plan.op == "agent" && !r.passages.is_empty() {
+        let briefs = r.passages.iter().enumerate().take(5).map(|(i, (t, b))| format!("• {t}: {} [{}]", ai::summarize_local(b, 1), i + 1)).collect::<Vec<_>>().join("\n");
+        return format!("Research brief for “{q}” — reviewed {} pages.\n\nKey findings\n{briefs}\n\n{text}", r.passages.len());
+    }
+    let keep: Vec<AiSource> = used.iter().filter_map(|i| r.sources.get(*i).cloned()).collect();
+    if !keep.is_empty() {
+        // keep the passages in step so citations still line up
+        let passages = used.iter().filter_map(|i| r.passages.get(*i).cloned()).collect();
+        r.sources = keep;
+        r.passages = passages;
+    }
+    text
+}
+
+/// Sources with the best-matching block on each page, and suggested follow-up questions.
+pub fn finish_ask(st: &S, plan: AskPlan, text: String, provider: String) -> AiResp {
+    let conn = st.db();
+    let words: Vec<String> = tokens(&format!("{} {}", plan.q, text)).into_iter().filter(|w| !is_stopword(w) && w.len() > 2).collect();
+    let qwords: Vec<String> = tokens(&plan.q).into_iter().filter(|w| !is_stopword(w) && w.len() > 2).collect();
+    let mut followups: Vec<String> = vec![];
+    let mut sources = plan.r.sources;
+    for s in sources.iter_mut() {
+        let blocks = load_blocks(&conn, &s.page_id);
+        let best = blocks
+            .iter()
+            .filter(|b| !b.text.trim().is_empty())
+            .map(|b| {
+                let bw = tokens(&strip_html(&b.text));
+                (words.iter().filter(|w| bw.contains(w)).count(), b)
+            })
+            .filter(|(n, _)| *n > 0)
+            .max_by_key(|(n, _)| *n);
+        s.block = best.map(|(_, b)| b.id.clone());
+        if followups.len() < 3 {
+            // a heading on the page the question didn't touch makes a good next question
+            let fresh = blocks.iter().filter(|b| matches!(b.kind.as_str(), "h1" | "h2" | "h3")).map(|b| strip_html(&b.text)).find(|h| {
+                let hw = tokens(h);
+                !hw.is_empty() && !hw.iter().any(|w| qwords.contains(w)) && h.chars().count() < 60
+            });
+            let f = match fresh {
+                Some(h) => format!("What does “{}” say about {}?", s.title, h.trim().to_lowercase()),
+                None => format!("Summarize “{}”", s.title),
+            };
+            if !followups.contains(&f) {
+                followups.push(f);
+            }
+        }
+    }
+    AiResp { text, sources, provider, data: json!({ "followups": followups }) }
+}
+
+/// `POST /api/ai/stream`: ask / agent, answered as newline-delimited JSON [`AiChunk`]s so
+/// the answer appears as it is written.
+pub async fn stream(State(st): State<S>, a: Auth, Json(req): Json<AiReq>) -> Result<axum::response::Response, AppError> {
+    if !st.settings().ai_enabled {
+        return Err(forbidden(AI_OFF));
+    }
+    if req.op != "ask" && req.op != "agent" {
+        return Err(bad("Only questions can be streamed"));
+    }
+    if req.op == "agent" && a.user.ring == "stable" && !a.user.is_admin() {
+        return Err(forbidden("The research agent is available to the preview and canary release rings"));
+    }
+    let claude = st.cfg.anthropic_key.is_some();
+    let provider = if claude { format!("Claude · {}", st.cfg.ai_model) } else { "Codex local engine".to_string() };
+    let mut plan = plan_ask(&st, &a.user, &req)?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<AiChunk>(64);
+    tokio::spawn(async move {
+        let _ = tx.send(AiChunk::Start { sources: plan.r.sources.clone(), provider: provider.clone() }).await;
+        let mut text = None;
+        if claude && !plan.r.passages.is_empty() {
+            let t2 = tx.clone();
+            let sent = ai::claude_stream(&st, plan.system, &plan.prompt, 16000, move |d| {
+                let _ = t2.try_send(AiChunk::Delta { text: d.to_string() });
+            })
+            .await;
+            match sent {
+                Ok(t) => text = Some(t),
+                Err(e) => tracing::warn!("streamed answer failed, answering locally: {e}"),
+            }
+        }
+        let text = match text {
+            Some(t) => t,
+            None => {
+                let t = local_answer(&mut plan);
+                // stream the local answer a few words at a time
+                let words: Vec<&str> = t.split_inclusive(' ').collect();
+                for chunk in words.chunks(3) {
+                    if tx.send(AiChunk::Delta { text: chunk.concat() }).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(18)).await;
+                }
+                t
+            }
+        };
+        let resp = finish_ask(&st, plan, text, provider);
+        let _ = tx.send(AiChunk::Done { resp }).await;
+    });
+    let body = futures::stream::unfold(rx, |mut rx| async move {
+        let c = rx.recv().await?;
+        let mut line = serde_json::to_string(&c).unwrap_or_default();
+        line.push('\n');
+        Some((Ok::<_, std::convert::Infallible>(line), rx))
+    });
+    Ok(axum::response::Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .header("cache-control", "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(axum::body::Body::from_stream(body))
+        .map_err(|e| AppError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
+}
+
+/// `POST /api/ai/feedback`: thumbs up or down on an answer.
+pub async fn feedback(State(st): State<S>, a: Auth, Json(f): Json<AiFeedback>) -> R<Value> {
+    let conn = st.db();
+    conn.execute(
+        "INSERT INTO ai_feedback (id, user_id, question, answer, provider, helpful, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![db::uid(), a.user.id, f.question.chars().take(2000).collect::<String>(), f.answer.chars().take(8000).collect::<String>(), f.provider.chars().take(200).collect::<String>(), f.helpful, db::now()],
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/admin/ai-feedback`: totals and the latest unhelpful answers.
+pub async fn feedback_summary(State(st): State<S>, a: Auth) -> R<Value> {
+    if !a.user.is_admin() {
+        return Err(forbidden("Admins only"));
+    }
+    let conn = st.db();
+    let count = |h: bool| conn.query_row("SELECT COUNT(*) FROM ai_feedback WHERE helpful=?1", [h], |r| r.get::<_, i64>(0)).unwrap_or(0);
+    let (up, down) = (count(true), count(false));
+    let recent: Vec<Value> = conn
+        .prepare("SELECT f.question, f.provider, f.created_at, COALESCE(u.name, '') FROM ai_feedback f LEFT JOIN users u ON u.id=f.user_id WHERE f.helpful=0 ORDER BY f.created_at DESC LIMIT 10")
+        .and_then(|mut s| s.query_map([], |r| Ok(json!({ "question": r.get::<_, String>(0)?, "provider": r.get::<_, String>(1)?, "at": r.get::<_, i64>(2)?, "by": r.get::<_, String>(3)? }))).map(|it| it.flatten().collect()))
+        .unwrap_or_default();
+    Ok(Json(json!({ "up": up, "down": down, "recent": recent })))
 }
 
 pub fn load_glossary(conn: &rusqlite::Connection) -> Vec<GlossaryTerm> {

@@ -588,3 +588,104 @@ async fn csv_import_matches_columns_and_types_new_ones() {
     assert_eq!(app.put(&format!("/api/pages/{db}"), Some(&admin), json!({"db_views": views})).await.0, StatusCode::OK);
     assert_eq!(app.get(&format!("/api/db/{db}"), Some(&admin)).await.1["views"], views);
 }
+
+impl App {
+    /// A request whose reply is not one JSON value (e.g. a streamed answer): the raw text.
+    async fn raw_post(&self, path: &str, token: &str, body: Value) -> (StatusCode, String) {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+#[tokio::test]
+async fn search_filters_by_author_and_how_recently_it_changed() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (alice, alice_id) = app.user(&admin, "alice@example.com", "admin").await;
+    let sp = app.space(&admin, "Eng").await;
+    let mine = app.page(&admin, &sp, None, "Admin notes").await;
+    let hers = app.page(&alice, &sp, None, "Alice notes").await;
+    let ids = |v: &Value| v.as_array().unwrap().iter().map(|h| h["page_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    let (s, v) = app.get(&format!("/api/search?q=zanzibar&author={alice_id}"), Some(&admin)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ids(&v), vec![hers.clone()]);
+    assert!(v[0]["updated_by_name"].as_str().unwrap().contains("alice"), "{v}");
+    // no words: everything by that person
+    let (_, v) = app.get(&format!("/api/search?q=&author={admin_id}"), Some(&admin)).await;
+    assert!(ids(&v).contains(&mine) && !ids(&v).contains(&hers), "{v}");
+
+    // make the admin's page a month old
+    let month_ago = codex_server::db::now() - 31 * 86_400_000;
+    app.st.db().execute("UPDATE pages SET updated_at=?1 WHERE id=?2", rusqlite::params![month_ago, mine]).unwrap();
+    let (_, v) = app.get("/api/search?q=zanzibar&days=7", Some(&admin)).await;
+    assert_eq!(ids(&v), vec![hers.clone()]);
+    let (_, v) = app.get("/api/search?q=zanzibar&days=365", Some(&admin)).await;
+    assert_eq!(ids(&v).len(), 2);
+}
+
+#[tokio::test]
+async fn streamed_answers_arrive_in_pieces_and_respect_restrictions() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (bob, _) = app.user(&admin, "bob@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let open = app.page(&admin, &sp, None, "Deploy runbook").await;
+    let secret = app.page(&admin, &sp, None, "Deploy secrets").await;
+    app.restrict(&admin, &secret, &[(&admin_id, true)]).await;
+
+    let (s, body) = app.raw_post("/api/ai/stream", &bob, json!({"op": "ask", "prompt": "What is the zanzibar deploy codeword?"})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let lines: Vec<Value> = body.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.first().unwrap()["t"], "start", "{body}");
+    assert!(lines.iter().filter(|l| l["t"] == "delta").count() > 1, "answer should come in pieces: {body}");
+    let done = lines.last().unwrap();
+    assert_eq!(done["t"], "done", "{body}");
+    let resp = &done["resp"];
+    // the pieces add up to the answer
+    let joined: String = lines.iter().filter(|l| l["t"] == "delta").map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(joined, resp["text"].as_str().unwrap());
+    let sources: Vec<&str> = resp["sources"].as_array().unwrap().iter().map(|x| x["page_id"].as_str().unwrap()).collect();
+    assert!(sources.contains(&open.as_str()) && !sources.contains(&secret.as_str()), "{sources:?}");
+    // citations point at the matching block, and there are follow-up suggestions
+    assert_eq!(resp["sources"][0]["block"].as_str().map(|b| b.starts_with('b')), Some(true), "{resp}");
+    assert!(!resp["data"]["followups"].as_array().unwrap().is_empty(), "{resp}");
+
+    // a follow-up carries the conversation so far
+    let (s, body) = app
+        .raw_post("/api/ai/stream", &bob, json!({"op": "ask", "prompt": "and who wrote it?", "history": [{"q": "What is the zanzibar deploy codeword?", "a": resp["text"]}]}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(body.contains(&open), "follow-up should still find the runbook: {body}");
+
+    // only questions stream, and AI off means off
+    assert_eq!(app.raw_post("/api/ai/stream", &bob, json!({"op": "draft", "prompt": "x"})).await.0, StatusCode::BAD_REQUEST);
+    app.settings(&admin, json!({"ai_enabled": false})).await;
+    assert_eq!(app.raw_post("/api/ai/stream", &bob, json!({"op": "ask", "prompt": "zanzibar"})).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn answer_feedback_is_counted_for_admins() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (bob, _) = app.user(&admin, "bob@example.com", "member").await;
+    for helpful in [true, true, false] {
+        let (s, v) = app.post("/api/ai/feedback", Some(&bob), json!({"question": "Where is the runbook?", "answer": "…", "provider": "Codex local engine", "helpful": helpful})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    assert_eq!(app.get("/api/admin/ai-feedback", Some(&bob)).await.0, StatusCode::FORBIDDEN);
+    let (s, v) = app.get("/api/admin/ai-feedback", Some(&admin)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["up"].as_i64(), v["down"].as_i64()), (Some(2), Some(1)));
+    assert_eq!(v["recent"][0]["question"], "Where is the runbook?");
+}

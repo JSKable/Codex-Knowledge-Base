@@ -246,6 +246,7 @@ fn Security() -> impl IntoView {
                         <p class="muted sm">"Ask AI, page summaries, AI drafting and rewriting, AI summary columns in databases, and natural-language automation rules. When off, these are hidden for everyone and the server refuses AI requests."</p>
                         <label class="toggle-row"><span class="grow">"Enable AI features"</span>
                             <label class="switch"><input type="checkbox" prop:checked=v.ai_enabled on:change=move |_| { let mut x = v7.clone(); x.ai_enabled = !x.ai_enabled; save.run(x); }/><span></span></label></label>
+                        <AiFeedbackSummary/>
                     </div>
                 </div>
             }
@@ -599,5 +600,42 @@ fn Backups() -> impl IntoView {
             </tbody>
         </table>
         <p class="muted xs">"To restore, stop the server, put a snapshot (renamed to codex.db) in its data folder, and start it again. The full-backup zip has step-by-step instructions."</p>
+    }
+}
+
+/// Thumbs up / down people gave AI answers, and the latest unhelpful questions.
+#[component]
+fn AiFeedbackSummary() -> impl IntoView {
+    let data = RwSignal::new(None::<serde_json::Value>);
+    leptos::task::spawn_local(async move {
+        if let Ok(v) = api::get::<serde_json::Value>("/api/admin/ai-feedback").await {
+            let _ = data.try_set(Some(v));
+        }
+    });
+    move || {
+        data.get().map(|v| {
+            let (up, down) = (v["up"].as_i64().unwrap_or(0), v["down"].as_i64().unwrap_or(0));
+            let recent = v["recent"].as_array().cloned().unwrap_or_default();
+            view! {
+                <div class="ai-feedback-summary">
+                    <div class="label-sm">"Answer feedback"</div>
+                    {if up + down == 0 {
+                        view! { <p class="muted sm">"No one has rated an answer yet."</p> }.into_any()
+                    } else {
+                        view! {
+                            <p class="sm">{format!("👍 {up} helpful · 👎 {down} not helpful ({}% helpful)", up * 100 / (up + down))}</p>
+                            {(!recent.is_empty()).then(|| view! {
+                                <div class="muted xs">"Recent questions marked not helpful"</div>
+                                <ul class="feedback-list">
+                                    {recent.into_iter().map(|r| view! {
+                                        <li><span>{r["question"].as_str().unwrap_or("").to_string()}</span><span class="muted xs">{format!(" — {}, {}", r["by"].as_str().unwrap_or(""), ago(r["at"].as_i64().unwrap_or(0)))}</span></li>
+                                    }).collect_view()}
+                                </ul>
+                            })}
+                        }.into_any()
+                    }}
+                </div>
+            }
+        })
     }
 }

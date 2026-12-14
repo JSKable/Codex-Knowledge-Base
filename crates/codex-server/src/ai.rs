@@ -54,6 +54,63 @@ pub async fn claude(st: &S, system: &str, prompt: &str, max_tokens: u32) -> Resu
     Ok(text)
 }
 
+/// Call Claude with streaming on: `on_text` gets each piece of text as it arrives, and the
+/// whole answer is returned at the end.
+pub async fn claude_stream(st: &S, system: &str, prompt: &str, max_tokens: u32, on_text: impl Fn(&str)) -> Result<String, String> {
+    use futures::StreamExt;
+    let key = st.cfg.anthropic_key.clone().ok_or("no key")?;
+    let body = json!({
+        "model": st.cfg.ai_model,
+        "max_tokens": max_tokens,
+        "system": system,
+        "stream": true,
+        "output_config": { "effort": "low" },
+        "fallbacks": "default",
+        "messages": [{ "role": "user", "content": prompt }],
+    });
+    let res = st
+        .http
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", key)
+        .header("anthropic-version", "2026-10-21")
+        .header("anthropic-beta", "server-side-fallback-2026-07-01")
+        .header("content-type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        let v: Value = res.json().await.unwrap_or_default();
+        return Err(v["error"]["message"].as_str().unwrap_or("Claude request failed").to_string());
+    }
+    let mut stream = res.bytes_stream();
+    let (mut buf, mut text) = (Vec::<u8>::new(), String::new());
+    while let Some(chunk) = stream.next().await {
+        buf.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+        while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=i).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:") else { continue };
+            let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else { continue };
+            match ev["type"].as_str() {
+                Some("content_block_delta") if ev["delta"]["type"] == "text_delta" => {
+                    if let Some(t) = ev["delta"]["text"].as_str() {
+                        text.push_str(t);
+                        on_text(t);
+                    }
+                }
+                Some("message_delta") if ev["delta"]["stop_reason"] == "refusal" => return Err("The model declined this request".into()),
+                Some("error") => return Err(ev["error"]["message"].as_str().unwrap_or("Claude stream failed").to_string()),
+                _ => {}
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        return Err("Empty response".into());
+    }
+    Ok(text)
+}
+
 pub fn sentences(text: &str) -> Vec<String> {
     let mut out = vec![];
     for line in text.lines() {

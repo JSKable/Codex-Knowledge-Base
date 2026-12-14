@@ -447,3 +447,85 @@ async fn page_width_and_cover_are_saved_and_checked() {
     app.put(&format!("/api/spaces/{sp}/members"), Some(&admin), json!({"user_id": viewer_id, "role": "viewer"})).await;
     assert_eq!(app.put(&path, Some(&viewer), json!({"width": "narrow"})).await.0, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn people_can_ask_for_access_and_owners_grant_or_decline() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (owner, owner_id) = app.user(&admin, "owner@example.com", "member").await;
+    let (bob, _) = app.user(&admin, "bob@example.com", "member").await;
+    let (carol, _) = app.user(&admin, "carol@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let p = app.page(&owner, &sp, None, "Plan").await;
+    app.restrict(&owner, &p, &[(&owner_id, true), (&admin_id, true)]).await;
+    assert!(!app.can_view(&bob, &p).await);
+
+    // asking twice makes one request; the owner hears about it
+    for _ in 0..2 {
+        let (s, v) = app.post(&format!("/api/pages/{p}/request-access"), Some(&bob), json!({"message": "For the Q3 review"})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (_, reqs) = app.get(&format!("/api/pages/{p}/access-requests"), Some(&owner)).await;
+    let reqs = reqs.as_array().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["message"], "For the Q3 review");
+    let (_, notes) = app.get("/api/notifications", Some(&owner)).await;
+    assert!(notes.as_array().unwrap().iter().any(|n| n["kind"] == "access" && n["title"].as_str().unwrap().contains("asked for access")));
+    // only people who can edit the page see and decide requests
+    assert_eq!(app.get(&format!("/api/pages/{p}/access-requests"), Some(&carol)).await.0, StatusCode::FORBIDDEN);
+
+    // grant view: bob can read, not edit
+    let rid = reqs[0]["id"].as_str().unwrap();
+    let (s, v) = app.post(&format!("/api/pages/{p}/access-requests/{rid}"), Some(&owner), json!({"decision": "view"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(app.can_view(&bob, &p).await);
+    assert!(!app.can_edit(&bob, &p).await);
+    assert!(app.get(&format!("/api/pages/{p}/access-requests"), Some(&owner)).await.1.as_array().unwrap().is_empty());
+
+    // decline: carol stays out
+    app.post(&format!("/api/pages/{p}/request-access"), Some(&carol), json!({})).await;
+    let (_, reqs) = app.get(&format!("/api/pages/{p}/access-requests"), Some(&owner)).await;
+    let rid = reqs[0]["id"].as_str().unwrap().to_string();
+    app.post(&format!("/api/pages/{p}/access-requests/{rid}"), Some(&owner), json!({"decision": "decline"})).await;
+    assert!(!app.can_view(&carol, &p).await);
+    // someone who already has access can't file a request
+    assert_eq!(app.post(&format!("/api/pages/{p}/request-access"), Some(&bob), json!({})).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn watchers_hear_about_comments_and_resolving_records_who() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (alice, _) = app.user(&admin, "alice@example.com", "member").await;
+    let (bob, _) = app.user(&admin, "bob@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let p = app.page(&admin, &sp, None, "RFC").await;
+    let (_, w) = app.post(&format!("/api/pages/{p}/watch"), Some(&alice), json!({})).await;
+    assert_eq!(w["watching"], true);
+    assert_eq!(app.get(&format!("/api/pages/{p}"), Some(&alice)).await.1["watching"], true);
+    let (_, c) = app.post(&format!("/api/pages/{p}/comments"), Some(&bob), json!({"body": "Looks good"})).await;
+    let (_, notes) = app.get("/api/notifications", Some(&alice)).await;
+    assert!(notes.as_array().unwrap().iter().any(|n| n["kind"] == "comment"), "{notes}");
+    // commenting made bob a watcher
+    assert_eq!(app.get(&format!("/api/pages/{p}"), Some(&bob)).await.1["watching"], true);
+    // resolve records who and when; reopening clears it
+    let cid = c["id"].as_str().unwrap();
+    let (_, r) = app.put(&format!("/api/comments/{cid}"), Some(&alice), json!({"resolved": true})).await;
+    assert_eq!(r["resolved_by_name"], "alice@example.com");
+    assert!(r["resolved_at"].as_i64().unwrap() > 0);
+    let (_, r) = app.put(&format!("/api/comments/{cid}"), Some(&alice), json!({"resolved": false})).await;
+    assert_eq!(r["resolved_by_name"], "");
+}
+
+#[tokio::test]
+async fn notification_settings_round_trip_and_say_if_email_is_off() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (_, s) = app.get("/api/me/notifications", Some(&admin)).await;
+    assert_eq!(s["digest"], "off");
+    assert_eq!(s["email_available"], false);
+    let (st, s) = app.put("/api/me/notifications", Some(&admin), json!({"digest": "daily", "email_mentions": true, "email": ""})).await;
+    assert_eq!(st, StatusCode::OK, "{s}");
+    assert_eq!(s["digest"], "daily");
+    assert_eq!(s["email_mentions"], true);
+}

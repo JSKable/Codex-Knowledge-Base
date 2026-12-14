@@ -59,6 +59,22 @@ pub struct Toast {
     pub id: u32,
     pub kind: String,
     pub text: String,
+    /// Label of the toast's button (Undo…); its action is in TOAST_ACTIONS.
+    pub action: Option<String>,
+}
+
+thread_local! {
+    static TOAST_ACTIONS: RefCell<std::collections::HashMap<u32, Callback<()>>> = Default::default();
+}
+
+/// Run a toast's action (its button was pressed) and dismiss it.
+pub fn run_toast_action(id: u32) {
+    if let Some(cb) = TOAST_ACTIONS.with(|m| m.borrow_mut().remove(&id)) {
+        cb.run(());
+    }
+    if let Some(c) = try_ctx() {
+        c.toasts.update(|v| v.retain(|t| t.id != id));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -108,9 +124,24 @@ impl AppCtx {
         c
     }
 
+    /// A toast with a button (e.g. Undo), shown a little longer than usual.
+    pub fn toast_action(&self, kind: &str, text: impl Into<String>, label: &str, action: Callback<()>) {
+        let id = (js_sys::Math::random() * 1e9) as u32;
+        TOAST_ACTIONS.with(|m| m.borrow_mut().insert(id, action));
+        self.toasts.update(|v| v.push(Toast { id, kind: kind.into(), text: text.into(), action: Some(label.into()) }));
+        let toasts = self.toasts;
+        set_timeout(
+            move || {
+                TOAST_ACTIONS.with(|m| m.borrow_mut().remove(&id));
+                toasts.update(|v| v.retain(|t| t.id != id));
+            },
+            std::time::Duration::from_millis(7000),
+        );
+    }
+
     pub fn toast(&self, kind: &str, text: impl Into<String>) {
         let id = (js_sys::Math::random() * 1e9) as u32;
-        let t = Toast { id, kind: kind.into(), text: text.into() };
+        let t = Toast { id, kind: kind.into(), text: text.into(), action: None };
         self.toasts.update(|v| v.push(t));
         let toasts = self.toasts;
         set_timeout(move || toasts.update(|v| v.retain(|t| t.id != id)), std::time::Duration::from_millis(4200));

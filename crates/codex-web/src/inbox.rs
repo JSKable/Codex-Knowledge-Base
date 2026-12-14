@@ -18,7 +18,7 @@ fn matches(filter: &str, n: &Notification) -> bool {
         "unread" => !n.read,
         "mentions" => matches!(n.kind.as_str(), "mention" | "reply"),
         "assigned" => n.kind == "assignment",
-        "pages" => matches!(n.kind.as_str(), "publish" | "announcement" | "access"),
+        "pages" => matches!(n.kind.as_str(), "publish" | "comment" | "announcement" | "access"),
         "other" => matches!(n.kind.as_str(), "automation" | "security" | "welcome"),
         _ => true,
     }
@@ -27,7 +27,7 @@ fn matches(filter: &str, n: &Notification) -> bool {
 fn kind_icon(kind: &str) -> &'static str {
     match kind {
         "mention" => "at",
-        "reply" => "message",
+        "reply" | "comment" => "message",
         "assignment" => "check",
         "publish" => "send",
         "automation" => "zap",

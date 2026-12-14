@@ -162,6 +162,9 @@ pub struct PageFull {
     /// gradient name like "g:aurora"; empty for none).
     #[serde(default)]
     pub layout: PageLayout,
+    /// You get notified when this page is published or commented on.
+    #[serde(default)]
+    pub watching: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -268,6 +271,35 @@ pub struct Comment {
     pub attachments: Vec<Attachment>,
     pub reactions: Vec<Reaction>,
     pub page_title: String,
+    /// Who resolved the thread, and when (0 if open).
+    #[serde(default)]
+    pub resolved_by_name: String,
+    #[serde(default)]
+    pub resolved_at: i64,
+}
+
+/// Someone asking for access to a page they can't open.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct AccessRequest {
+    pub id: String,
+    pub page_id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub user_email: String,
+    pub message: String,
+    pub created_at: i64,
+}
+
+/// Your email notification settings.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct NotificationSettings {
+    /// "off" | "daily"
+    pub digest: String,
+    pub email_mentions: bool,
+    /// Whether this server can send email at all.
+    #[serde(default)]
+    pub email_available: bool,
+    pub email: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

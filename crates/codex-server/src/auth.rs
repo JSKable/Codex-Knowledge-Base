@@ -202,3 +202,15 @@ pub async fn directory(State(st): State<S>, _a: Auth) -> R<Vec<User>> {
     let users = stmt.query_map([], user_row)?.filter_map(|x| x.ok()).collect();
     Ok(Json(users))
 }
+
+pub async fn notification_settings(State(st): State<S>, a: Auth) -> R<NotificationSettings> {
+    let p = crate::mail::prefs(&st.db(), &a.user.id);
+    Ok(Json(NotificationSettings { digest: p.digest, email_mentions: p.email_mentions, email_available: crate::mail::enabled(), email: a.user.email.clone() }))
+}
+
+pub async fn set_notification_settings(State(st): State<S>, a: Auth, Json(n): Json<NotificationSettings>) -> R<NotificationSettings> {
+    let conn = st.db();
+    crate::mail::set_prefs(&conn, &a.user.id, &crate::mail::Prefs { digest: n.digest.clone(), email_mentions: n.email_mentions })?;
+    let p = crate::mail::prefs(&conn, &a.user.id);
+    Ok(Json(NotificationSettings { digest: p.digest, email_mentions: p.email_mentions, email_available: crate::mail::enabled(), email: a.user.email.clone() }))
+}

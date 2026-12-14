@@ -264,7 +264,13 @@ fn Toasts() -> impl IntoView {
     view! {
         <div class="toasts">
             <For each=move || c.toasts.get() key=|t| t.id let:t>
-                <div class=format!("toast toast-{}", t.kind)>{t.text.clone()}</div>
+                <div class=format!("toast toast-{}", t.kind) role="status">
+                    <span>{t.text.clone()}</span>
+                    {t.action.clone().map(|label| {
+                        let id = t.id;
+                        view! { <button class="toast-action" on:click=move |_| run_toast_action(id)>{label}</button> }
+                    })}
+                </div>
             </For>
         </div>
     }

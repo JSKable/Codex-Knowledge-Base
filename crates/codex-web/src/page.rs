@@ -62,7 +62,10 @@ pub fn PageView(
                 if e == "restricted:elevate" {
                     return view! { <BreakGlass id=idv.get_value() on_done=Callback::new(move |_| rev.update(|r| *r += 1))/> }.into_any();
                 }
-                return view! { <div class="page-wrap"><div class="empty big"><div class="empty-icon">"🔒"</div><h2>"Can't open this page"</h2><p class="muted">{e}</p><a class="btn" href="#/">"Back home"</a></div></div> }.into_any();
+                if e.contains("don't have access") {
+                    return view! { <RequestAccess id=idv.get_value()/> }.into_any();
+                }
+                return view! { <div class="page-wrap"><div class="empty big"><div class="empty-icon">"🔍"</div><h2>"Can't open this page"</h2><p class="muted">{e}</p><a class="btn" href="#/">"Back home"</a></div></div> }.into_any();
             }
             // re-mount the body only when the page identity/kind changes, not on every reload
             let key = page.with(|p| p.as_ref().map(|p| format!("{}:{}", p.meta.id, p.meta.kind)));
@@ -74,6 +77,49 @@ pub fn PageView(
                 }
             }
         }}
+    }
+}
+
+/// "You don't have access": ask the people who look after the page.
+#[component]
+fn RequestAccess(id: String) -> impl IntoView {
+    let message = RwSignal::new(String::new());
+    let sent = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let idv = StoredValue::new(id);
+    let send = move |_| {
+        let id = idv.get_value();
+        let m = message.get_untracked();
+        busy.set(true);
+        spawn(async move {
+            let r = api::post::<_, serde_json::Value>(&format!("/api/pages/{id}/request-access"), &json!({ "message": m })).await;
+            busy.set(false);
+            r?;
+            sent.set(true);
+            Ok(())
+        });
+    };
+    view! {
+        <div class="page-wrap narrow">
+            <div class="card request-access">
+                <div class="empty-icon">"🔒"</div>
+                <h2>"You don't have access to this page"</h2>
+                <Show when=move || !sent.get() fallback=|| view! {
+                    <div class="callout success"><span>"✅"</span><div>"Request sent. You'll get a notification when someone gives you access."</div></div>
+                    <a class="btn" href="#/">"Back home"</a>
+                }>
+                    <p class="muted">"It's restricted to specific people. Ask for access and the page's owner and the space's admins will be notified."</p>
+                    <label class="field">"Message (optional)"
+                        <textarea class="input" rows="3" placeholder="Why you need it, e.g. “Reviewing the Q3 plan with Grace”"
+                            prop:value=move || message.get() on:input=move |ev| message.set(event_target_value(&ev))></textarea>
+                    </label>
+                    <div class="row gap">
+                        <button class="btn primary" disabled=move || busy.get() on:click=send><Icon name="send"/>"Request access"</button>
+                        <a class="btn ghost" href="#/">"Back home"</a>
+                    </div>
+                </Show>
+            </div>
+        </div>
     }
 }
 
@@ -130,11 +176,59 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
     let comments_rev = RwSignal::new(0u32);
     let pending_comment = RwSignal::new(None::<(String, String)>);
     let task_quote = RwSignal::new(None::<(String, String)>);
-    let share_open = RwSignal::new(false);
+    // a notification about an access request links here with ?share=requests
+    // Follow mode: keep the block that person is working on in view.
+    let following = RwSignal::new(None::<String>);
+    Effect::new(move |prev: Option<Option<String>>| {
+        let Some(cid) = following.get() else { return None };
+        let others = room.live.others();
+        let Some(peer) = others.into_iter().find(|p| p.cid == cid) else {
+            following.set(None); // they left
+            return None;
+        };
+        if peer.block.is_some() && prev.flatten() != peer.block {
+            if let Some(b) = peer.block.clone() {
+                crate::blocks_view::scroll_to_block(&b);
+            }
+        }
+        peer.block
+    });
+    let share_open = RwSignal::new(current_hash().contains("share=requests") && initial.can_edit);
     let recorder = RwSignal::new(false);
     let editing = RwSignal::new(initial.meta.kind == "live" || (initial.published.is_none() && initial.can_edit));
     let can_edit = initial.can_edit;
     let idv = StoredValue::new(id.clone());
+
+    // Inline comment threads (open ones), for highlighting their text in the page.
+    let focus_comment = RwSignal::new(None::<String>);
+    let threads = RwSignal::new(Vec::<(String, String, String)>::new());
+    Effect::new(move |_| {
+        comments_rev.track();
+        let id = idv.get_value();
+        leptos::task::spawn_local(async move {
+            if let Ok(list) = api::get::<Vec<Comment>>(&format!("/api/pages/{id}/comments")).await {
+                let open: Vec<(String, String, String)> = list
+                    .into_iter()
+                    .filter(|c| c.parent_id.is_none() && !c.resolved)
+                    .filter_map(|c| Some((c.id, c.block_id?, c.quote)))
+                    .collect();
+                let _ = threads.try_set(open);
+            }
+        });
+    });
+    let open_thread = move |cid: String| {
+        focus_comment.set(Some(cid));
+        panel.set(Panel::None);
+        request_animation_frame(move || panel.set(Panel::Comments));
+    };
+    // Mark the commented text (read view) or the block (while editing) after each render.
+    Effect::new(move |_| {
+        let list = threads.get();
+        editing.track();
+        doc.blocks.track();
+        page.track();
+        request_animation_frame(move || mark_comment_threads(&list));
+    });
 
     // keep doc state in sync with reloads (e.g. after publish/restore)
     Effect::new(move |prev: Option<()>| {
@@ -396,7 +490,15 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
 
     view! {
         <div class=format!("page-shell kind-{kind}") class:embed=embed class:with-panel=move || panel.get() != Panel::None>
-            <div class="page-main">
+            <div class="page-main" on:click=move |ev: leptos::ev::MouseEvent| {
+                use wasm_bindgen::JsCast;
+                let Some(t) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return };
+                // highlighted text, or the comment bubble beside a block being edited
+                if let Some(cid) = t.closest("[data-thread]").ok().flatten().and_then(|e| e.get_attribute("data-thread")) {
+                    ev.prevent_default();
+                    open_thread(cid);
+                }
+            }>
                 {(!embed).then(|| view! {
                     <div class="page-topbar">
                         <nav class="crumbs" aria-label="Breadcrumb">
@@ -427,7 +529,14 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                         <Show when=move || !room.live.connected.get()>
                             <span class="conn-warn" role="status"><span class="conn-dot"></span>"Reconnecting… edits will sync when you're back online"</span>
                         </Show>
-                        <PresenceStack peers=Signal::derive(move || room.live.others())/>
+                        <Show when=move || following.get().is_some()>
+                            <button class="chip follow-chip" on:click=move |_| following.set(None)>
+                                {move || format!("Following {} · Stop", room.live.others().into_iter().find(|p| Some(&p.cid) == following.get().as_ref()).map(|p| p.name).unwrap_or_default())}
+                            </button>
+                        </Show>
+                        <PresenceStack peers=Signal::derive(move || room.live.others())
+                            following=Signal::derive(move || following.get())
+                            on_follow=Callback::new(move |cid: String| following.update(|f| *f = if f.as_ref() == Some(&cid) { None } else { Some(cid) }))/>
                         {move || {
                             let f = full();
                             let k = f.meta.kind.clone();
@@ -539,7 +648,7 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                 Panel::None => ().into_any(),
                 Panel::Comments => view! {
                     <aside class="side-panel">
-                        <crate::comments::CommentsPanel page_id=idv.get_value() can_comment=full().can_comment focus=comment.clone() rev=comments_rev pending=pending_comment room=room on_close=Callback::new(move |_| panel.set(Panel::None))/>
+                        <crate::comments::CommentsPanel page_id=idv.get_value() can_comment=full().can_comment focus=focus_comment.get_untracked().or(comment.clone()) rev=comments_rev pending=pending_comment room=room on_close=Callback::new(move |_| panel.set(Panel::None))/>
                     </aside>
                 }.into_any(),
                 Panel::History => view! {
@@ -717,6 +826,21 @@ fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Call
             })}
             {(can_edit && kind != "database").then(|| view! { <button class="menu-item" on:click=move |_| { close.run(()); recorder.set(true); }><Icon name="video"/>"Record video message"</button> })}
             {ctx().ai_enabled_untracked().then(|| view! { <button class="menu-item" on:click=summarize><Icon name="sparkles"/>"Summarize with AI"</button> })}
+            {
+                let watching = RwSignal::new(f.watching);
+                view! {
+                    <button class="menu-item" on:click=move |_| {
+                        let pid = id.get_value();
+                        spawn(async move {
+                            let r: serde_json::Value = api::post(&format!("/api/pages/{pid}/watch"), &json!({})).await?;
+                            let on = r["watching"].as_bool().unwrap_or(false);
+                            watching.set(on);
+                            ctx().ok(if on { "Watching: you'll be notified about new versions and comments" } else { "Stopped watching this page" });
+                            Ok(())
+                        });
+                    }><Icon name="bell"/>{move || if watching.get() { "Stop watching" } else { "Watch page" }}</button>
+                }
+            }
             <button class="menu-item" on:click=move |_| { close.run(()); panel.set(Panel::Tasks); }><Icon name="check"/>"Linked tasks"</button>
             <button class="menu-item" on:click=embed_link><Icon name="code"/>"Copy embed link"</button>
             {(kind == "database").then(|| view! {
@@ -905,4 +1029,75 @@ pub const COVER_GRADIENTS: [(&str, &str); 8] = [
 
 fn cover_gradient(name: &str) -> &'static str {
     COVER_GRADIENTS.iter().find(|g| g.0 == name).map(|g| g.1).unwrap_or(COVER_GRADIENTS[0].1)
+}
+
+/// Show open inline comments on the page: wrap the quoted text in a highlight when reading;
+/// while editing (where the text must stay untouched) mark the block with a comment bubble.
+fn mark_comment_threads(threads: &[(String, String, String)]) {
+    use wasm_bindgen::JsCast;
+    let Ok(old) = document().query_selector_all(".comment-bubble") else { return };
+    for i in 0..old.length() {
+        if let Some(n) = old.get(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
+            n.remove();
+        }
+    }
+    // un-highlight threads that were resolved or deleted
+    if let Ok(marks) = document().query_selector_all("mark.comment-hl") {
+        for i in 0..marks.length() {
+            let Some(m) = marks.get(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else { continue };
+            let id = m.get_attribute("data-thread").unwrap_or_default();
+            if !threads.iter().any(|t| t.0 == id) {
+                if let Some(parent) = m.parent_node() {
+                    while let Some(child) = m.first_child() {
+                        let _ = parent.insert_before(&child, Some(&m));
+                    }
+                    let _ = parent.remove_child(&m);
+                    parent.normalize();
+                }
+            }
+        }
+    }
+    for (cid, block, quote) in threads {
+        let Some(blk) = document().get_element_by_id(&format!("b-{block}")) else { continue };
+        let editing = blk.closest(".doc.editing").ok().flatten().is_some();
+        if editing {
+            if let Ok(b) = document().create_element("button") {
+                b.set_class_name("comment-bubble");
+                let _ = b.set_attribute("data-thread", cid);
+                let _ = b.set_attribute("contenteditable", "false");
+                let _ = b.set_attribute("aria-label", "Open comment");
+                b.set_text_content(Some("💬"));
+                let _ = blk.append_child(&b);
+            }
+            continue;
+        }
+        if quote.trim().is_empty() || blk.query_selector(&format!("[data-thread='{cid}']")).ok().flatten().is_some() {
+            continue;
+        }
+        highlight_text(&blk, quote.trim(), cid);
+    }
+}
+
+/// Wrap the first occurrence of `quote` inside `root` (within one text node) in a mark.
+fn highlight_text(root: &web_sys::Element, quote: &str, cid: &str) {
+    use wasm_bindgen::JsCast;
+    let Ok(walker) = document().create_tree_walker_with_what_to_show(root, 4 /* SHOW_TEXT */) else { return };
+    while let Ok(Some(node)) = walker.next_node() {
+        let Ok(text) = node.clone().dyn_into::<web_sys::Text>() else { continue };
+        let content = text.data();
+        let Some(at) = content.find(quote) else { continue };
+        let start = content[..at].encode_utf16().count() as u32;
+        let len = quote.encode_utf16().count() as u32;
+        let Ok(range) = document().create_range() else { return };
+        if range.set_start(&text, start).is_err() || range.set_end(&text, start + len).is_err() {
+            return;
+        }
+        if let Ok(mark) = document().create_element("mark") {
+            mark.set_class_name("comment-hl");
+            let _ = mark.set_attribute("data-thread", cid);
+            let _ = mark.set_attribute("title", "Open comment");
+            let _ = range.surround_contents(&mark);
+        }
+        return;
+    }
 }

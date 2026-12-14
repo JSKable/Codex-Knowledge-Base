@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const COLS: &str = "c.id,c.page_id,c.parent_id,c.block_id,c.quote,c.body,c.author_id,COALESCE(u.name,'Someone'),COALESCE(u.color,'#888'),
-  c.created_at,c.resolved,c.assignee_id,a.name,c.due,c.done,c.attachments,COALESCE(p.title,'')";
+  c.created_at,c.resolved,c.assignee_id,a.name,c.due,c.done,c.attachments,COALESCE(p.title,''),COALESCE(rb.name,''),c.resolved_at";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Comment> {
     Ok(Comment {
@@ -31,13 +31,15 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Comment> {
         attachments: serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default(),
         reactions: vec![],
         page_title: r.get(16)?,
+        resolved_by_name: r.get(17)?,
+        resolved_at: r.get(18)?,
     })
 }
 
 pub fn query_comments(conn: &Connection, user: &User, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> Vec<Comment> {
     let sql = format!(
         "SELECT {COLS} FROM comments c LEFT JOIN users u ON u.id=c.author_id LEFT JOIN users a ON a.id=c.assignee_id
-         LEFT JOIN pages p ON p.id=c.page_id WHERE {where_sql}"
+         LEFT JOIN pages p ON p.id=c.page_id LEFT JOIN users rb ON rb.id=c.resolved_by WHERE {where_sql}"
     );
     let mut list: Vec<Comment> = conn
         .prepare(&sql)
@@ -115,6 +117,23 @@ pub async fn create(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(n
             notify(&conn, asg, "assignment", &format!("{} assigned you a follow-up on {title}", a.user.name), &n.body, &link);
         }
     }
+    // commenting on a page means you follow it; people following it hear about the comment
+    let _ = conn.execute("INSERT OR IGNORE INTO watches(page_id,user_id) VALUES(?1,?2)", params![id, a.user.id]);
+    let mut already: Vec<String> = mentioned_users(&conn, &n.body);
+    already.push(a.user.id.clone());
+    if let Some(asg) = &n.assignee_id {
+        already.push(asg.clone());
+    }
+    if let Some(parent) = &n.parent_id {
+        if let Ok(author) = conn.query_row("SELECT author_id FROM comments WHERE id=?1", [parent], |r| r.get::<_, String>(0)) {
+            already.push(author);
+        }
+    }
+    for w in watchers(&conn, &id) {
+        if !already.contains(&w) && load_user(&conn, &w).ok().and_then(|u| page_access(&conn, &u, &id).ok()).is_some_and(|acc| acc.view) {
+            notify(&conn, &w, "comment", &format!("{} commented on {title}", a.user.name), &n.body, &link);
+        }
+    }
     // notify the thread starter on replies
     if let Some(parent) = &n.parent_id {
         if let Ok(author) = conn.query_row("SELECT author_id FROM comments WHERE id=?1", [parent], |r| r.get::<_, String>(0)) {
@@ -154,7 +173,8 @@ pub async fn update(State(st): State<S>, a: Auth, Path(cid): Path<String>, Json(
         conn.execute("UPDATE comments SET body=?2 WHERE id=?1", params![cid, b])?;
     }
     if let Some(r) = u.resolved {
-        conn.execute("UPDATE comments SET resolved=?2 WHERE id=?1 OR parent_id=?1", params![cid, r as i64])?;
+        let (by, at) = if r { (Some(a.user.id.clone()), db::now()) } else { (None, 0) };
+        conn.execute("UPDATE comments SET resolved=?2, resolved_by=?3, resolved_at=?4 WHERE id=?1 OR parent_id=?1", params![cid, r as i64, by, at])?;
     }
     if let Some(asg) = u.assignee_id {
         conn.execute("UPDATE comments SET assignee_id=?2 WHERE id=?1", params![cid, asg])?;

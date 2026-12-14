@@ -10,7 +10,8 @@ use serde_json::json;
 pub fn ShareDialog(page: PageFull, on_close: Callback<()>) -> impl IntoView {
     let c = ctx();
     let id = StoredValue::new(page.meta.id.clone());
-    let tab = RwSignal::new("people");
+    let tab = RwSignal::new(if current_hash().contains("share=requests") { "requests" } else { "people" });
+    let requests = RwSignal::new(Vec::<AccessRequest>::new());
     let restrictions = RwSignal::new(Vec::<Restriction>::new());
     let links = RwSignal::new(Vec::<ShareLink>::new());
     let days = RwSignal::new(7i64);
@@ -30,6 +31,27 @@ pub fn ShareDialog(page: PageFull, on_close: Callback<()>) -> impl IntoView {
         });
     };
     load();
+    let load_requests = move || {
+        let pid = id.get_value();
+        leptos::task::spawn_local(async move {
+            if let Ok(r) = api::get::<Vec<AccessRequest>>(&format!("/api/pages/{pid}/access-requests")).await {
+                requests.set(r);
+            }
+        });
+    };
+    if page.can_edit {
+        load_requests();
+    }
+    let decide = move |rid: String, decision: &'static str| {
+        let pid = id.get_value();
+        spawn(async move {
+            let _: serde_json::Value = api::post(&format!("/api/pages/{pid}/access-requests/{rid}"), &json!({ "decision": decision })).await?;
+            ctx().ok(match decision { "decline" => "Request declined", "edit" => "Access granted: can edit", _ => "Access granted: can view" });
+            load_requests();
+            load();
+            Ok(())
+        });
+    };
     let save_restrictions = move |list: Vec<Restriction>| {
         let pid = id.get_value();
         spawn(async move {
@@ -87,8 +109,37 @@ pub fn ShareDialog(page: PageFull, on_close: Callback<()>) -> impl IntoView {
                     <button class:active=move || tab.get() == "people" on:click=move |_| tab.set("people")><Icon name="users" size=14/>"People & restrictions"</button>
                     <button class:active=move || tab.get() == "public" on:click=move |_| tab.set("public")><Icon name="globe" size=14/>"Public link"</button>
                     <button class:active=move || tab.get() == "link" on:click=move |_| tab.set("link")><Icon name="link" size=14/>"Copy link"</button>
+                    <Show when=move || !requests.get().is_empty()>
+                        <button class:active=move || tab.get() == "requests" on:click=move |_| tab.set("requests")>
+                            <Icon name="users" size=14/>"Requests"<span class="count-pill">{move || requests.get().len()}</span>
+                        </button>
+                    </Show>
                 </div>
                 {move || match tab.get() {
+                    "requests" => view! {
+                        <div class="share-section">
+                            {move || if requests.get().is_empty() {
+                                view! { <div class="empty sm">"No pending requests."</div> }.into_any()
+                            } else {
+                                requests.get().into_iter().map(|r| {
+                                    let (a, b, c) = (r.id.clone(), r.id.clone(), r.id.clone());
+                                    let color = ctx().users.get_untracked().into_iter().find(|u| u.id == r.user_id).map(|u| u.color).unwrap_or_else(|| "#888".into());
+                                    view! {
+                                        <div class="person-row request-row">
+                                            <Avatar name=r.user_name.clone() color=color size=32/>
+                                            <div class="grow">
+                                                <div><b>{r.user_name.clone()}</b>" "<span class="muted xs">{r.user_email.clone()}" · "{ago(r.created_at)}</span></div>
+                                                {(!r.message.is_empty()).then(|| view! { <div class="muted sm">"“"{r.message.clone()}"”"</div> })}
+                                            </div>
+                                            <button class="btn sm primary" on:click=move |_| decide(a.clone(), "view")>"Can view"</button>
+                                            <button class="btn sm" on:click=move |_| decide(b.clone(), "edit")>"Can edit"</button>
+                                            <button class="btn sm ghost" on:click=move |_| decide(c.clone(), "decline")>"Decline"</button>
+                                        </div>
+                                    }
+                                }).collect_view().into_any()
+                            }}
+                        </div>
+                    }.into_any(),
                     "people" => { let space = space.get_value(); view! {
                         <div class="share-section">
                             <div class="access-row">

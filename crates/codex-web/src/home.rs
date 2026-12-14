@@ -332,13 +332,41 @@ pub fn Portal() -> impl IntoView {
 }
 
 #[component]
-pub fn PresenceStack(peers: Signal<Vec<Peer>>) -> impl IntoView {
+pub fn PresenceStack(
+    peers: Signal<Vec<Peer>>,
+    /// Click an avatar to follow that person (their connection id); None = no follow.
+    #[prop(optional)]
+    on_follow: Option<Callback<String>>,
+    #[prop(optional)] following: Option<Signal<Option<String>>>,
+) -> impl IntoView {
+    const SHOWN: usize = 5;
     view! {
-        <div class="presence-stack">
+        <div class="presence-stack" role="group" aria-label="People here now">
             {move || {
                 let mut seen = vec![];
-                peers.get().into_iter().filter(|p| { if seen.contains(&p.user_id) { false } else { seen.push(p.user_id.clone()); true } }).take(6)
-                    .map(|p| view! { <Avatar name=p.name.clone() color=p.color.clone() size=26/> }).collect_view()
+                let people: Vec<Peer> = peers.get().into_iter().filter(|p| { if seen.contains(&p.user_id) { false } else { seen.push(p.user_id.clone()); true } }).collect();
+                let extra = people.len().saturating_sub(SHOWN);
+                let names_extra = people.iter().skip(SHOWN).map(|p| p.name.clone()).collect::<Vec<_>>().join(", ");
+                let followed = following.and_then(|f| f.get());
+                view! {
+                    {people.into_iter().take(SHOWN).map(|p| {
+                        let cid = p.cid.clone();
+                        let is_followed = followed.as_deref() == Some(cid.as_str());
+                        let tip = match (on_follow.is_some(), is_followed) {
+                            (true, true) => format!("{} · following (click to stop)", p.name),
+                            (true, false) => format!("{} · click to follow", p.name),
+                            _ => p.name.clone(),
+                        };
+                        view! {
+                            <button class="presence-btn" class:followed=is_followed data-tip=tip.clone() aria-label=tip
+                                style=format!("--ring:{}", p.color)
+                                on:click=move |_| if let Some(f) = on_follow { f.run(cid.clone()) }>
+                                <Avatar name=p.name.clone() color=p.color.clone() size=26/>
+                            </button>
+                        }
+                    }).collect_view()}
+                    {(extra > 0).then(|| view! { <span class="presence-more" data-tip=names_extra>{format!("+{extra}")}</span> })}
+                }
             }}
         </div>
     }

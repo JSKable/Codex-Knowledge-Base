@@ -13,6 +13,7 @@ pub mod auth;
 pub mod automation;
 pub mod backup;
 pub mod import;
+pub mod mail;
 pub mod common;
 pub mod db;
 pub mod realtime;
@@ -154,6 +155,7 @@ pub fn router(state: S) -> Router {
         .route("/api/auth/sso/start", get(sso::start))
         .route("/api/auth/sso/callback", get(sso::callback))
         .route("/api/me", get(auth::me).put(auth::update_me))
+        .route("/api/me/notifications", get(auth::notification_settings).put(auth::set_notification_settings))
         .route("/api/users", get(auth::directory))
         // spaces
         .route("/api/spaces", get(sp::list).post(sp::create))
@@ -172,6 +174,10 @@ pub fn router(state: S) -> Router {
         .route("/api/pages/{id}/convert", post(pg::convert))
         .route("/api/pages/{id}/publish", post(pg::publish))
         .route("/api/pages/{id}/star", post(pg::star))
+        .route("/api/pages/{id}/watch", post(pg::watch))
+        .route("/api/pages/{id}/request-access", post(pg::request_access))
+        .route("/api/pages/{id}/access-requests", get(pg::access_requests))
+        .route("/api/pages/{id}/access-requests/{rid}", post(pg::decide_access))
         .route("/api/pages/{id}/view", post(pg::record_view))
         .route("/api/pages/{id}/stats", get(pg::stats))
         .route("/api/pages/{id}/versions", get(pg::versions))
@@ -346,6 +352,7 @@ pub async fn spawn(cfg: Config) -> anyhow_lite::Result<SocketAddr> {
     let state = build_state(cfg.clone())?;
     automation::start_scheduler(state.clone());
     backup::start_scheduler(state.clone());
+    mail::start_digests(state.clone());
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     let addr = listener.local_addr()?;
     let app = router(state);

@@ -141,7 +141,11 @@ pub fn page_full(conn: &Connection, user: &User, id: &str, acc: Access) -> Resul
             Ok(PageLayout { width: r.get::<_, Option<String>>(0)?.unwrap_or_default(), cover: r.get::<_, Option<String>>(1)?.unwrap_or_default() })
         })
         .unwrap_or_default();
+    let watching = conn
+        .query_row("SELECT 1 FROM watches WHERE page_id=?1 AND user_id=?2", params![id, user.id], |_| Ok(()))
+        .is_ok();
     Ok(PageFull {
+        watching,
         layout,
         blocks: load_blocks(conn, id),
         published,
@@ -566,15 +570,125 @@ pub async fn publish(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(
     touch_page(&conn, &id, &a.user.id);
     if r.notify_watchers {
         let title: String = conn.query_row("SELECT title FROM pages WHERE id=?1", [&id], |r| r.get(0))?;
-        let mut stmt = conn.prepare("SELECT user_id FROM stars WHERE page_id=?1 AND user_id != ?2")?;
-        let watchers: Vec<String> = stmt.query_map(params![id, a.user.id], |r| r.get(0))?.filter_map(|x| x.ok()).collect();
-        for w in watchers {
+        for w in watchers(&conn, &id).into_iter().filter(|w| *w != a.user.id) {
             notify(&conn, &w, "publish", &format!("{} published v{v} of {title}", a.user.name), &r.message, &format!("#/page/{id}"));
         }
     }
     automation::fire(&st, &conn, "page_published", &id, &a.user.id, "");
     realtime::publish(&st, &id, WsMsg::Reload { from: String::new() });
     Ok(Json(load_page(&conn, &id)?))
+}
+
+/// Follow or unfollow a page: watchers are notified when it's published or commented on.
+pub async fn watch(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<Value> {
+    let conn = st.db();
+    require_view(&conn, &a.user, &id)?;
+    let n = conn.execute("DELETE FROM watches WHERE page_id=?1 AND user_id=?2", params![id, a.user.id])?;
+    if n == 0 {
+        conn.execute("INSERT INTO watches(page_id,user_id) VALUES(?1,?2)", params![id, a.user.id])?;
+    }
+    Ok(Json(json!({ "watching": n == 0 })))
+}
+
+#[derive(Deserialize)]
+pub struct AccessAsk {
+    #[serde(default)]
+    message: String,
+}
+
+/// Ask for access to a page you can't open. The page's author, the people who manage its
+/// restrictions and the space's admins are told; the request waits in the Share dialog.
+pub async fn request_access(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(r): Json<AccessAsk>) -> R<Value> {
+    let conn = st.db();
+    let acc = page_access(&conn, &a.user, &id)?;
+    if acc.view {
+        return Err(bad("You already have access to this page"));
+    }
+    let pending = conn
+        .query_row("SELECT 1 FROM access_requests WHERE page_id=?1 AND user_id=?2 AND status='pending'", params![id, a.user.id], |_| Ok(()))
+        .is_ok();
+    if !pending {
+        let message: String = r.message.trim().chars().take(500).collect();
+        conn.execute(
+            "INSERT INTO access_requests(id,page_id,user_id,message,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![db::uid(), id, a.user.id, message, db::now()],
+        )?;
+        let (title, author, space): (String, String, String) =
+            conn.query_row("SELECT title, created_by, space_id FROM pages WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut deciders = vec![author];
+        for pid in ancestors(&conn, &id) {
+            let mut s = conn.prepare("SELECT user_id FROM page_restrictions WHERE page_id=?1 AND can_edit=1")?;
+            deciders.extend(s.query_map([&pid], |r| r.get::<_, String>(0))?.flatten());
+        }
+        let mut s = conn.prepare("SELECT user_id FROM space_members WHERE space_id=?1 AND role='admin'")?;
+        deciders.extend(s.query_map([&space], |r| r.get::<_, String>(0))?.flatten());
+        deciders.sort();
+        deciders.dedup();
+        for d in deciders.into_iter().filter(|d| *d != a.user.id) {
+            notify(&conn, &d, "access", &format!("{} asked for access to “{title}”", a.user.name), &message, &format!("#/page/{id}?share=requests"));
+        }
+        audit(&conn, &a.user.id, "access.request", &id, &message, &a.ip);
+    }
+    Ok(Json(json!({ "requested": true })))
+}
+
+pub async fn access_requests(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<Vec<AccessRequest>> {
+    let conn = st.db();
+    require_edit(&conn, &a.user, &id)?;
+    let mut s = conn.prepare(
+        "SELECT r.id, r.page_id, r.user_id, u.name, u.email, r.message, r.created_at FROM access_requests r JOIN users u ON u.id=r.user_id
+         WHERE r.page_id=?1 AND r.status='pending' ORDER BY r.created_at",
+    )?;
+    let rows = s
+        .query_map([&id], |r| {
+            Ok(AccessRequest { id: r.get(0)?, page_id: r.get(1)?, user_id: r.get(2)?, user_name: r.get(3)?, user_email: r.get(4)?, message: r.get(5)?, created_at: r.get(6)? })
+        })?
+        .flatten()
+        .collect();
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct AccessDecision {
+    /// "view" | "edit" | "decline"
+    decision: String,
+}
+
+/// Grant (view or edit) or decline a request. Granting adds the person wherever they were
+/// kept out: to each restricted page above this one, and to the space if they had no role.
+pub async fn decide_access(State(st): State<S>, a: Auth, Path((id, rid)): Path<(String, String)>, Json(d): Json<AccessDecision>) -> R<Value> {
+    let conn = st.db();
+    require_edit(&conn, &a.user, &id)?;
+    let uid: String = conn.query_row("SELECT user_id FROM access_requests WHERE id=?1 AND page_id=?2 AND status='pending'", params![rid, id], |r| r.get(0))?;
+    let title: String = conn.query_row("SELECT title FROM pages WHERE id=?1", [&id], |r| r.get(0))?;
+    if d.decision == "decline" {
+        conn.execute("UPDATE access_requests SET status='declined' WHERE id=?1", [&rid])?;
+        notify(&conn, &uid, "access", &format!("Your request for “{title}” was declined"), "", "#/");
+        audit(&conn, &a.user.id, "access.decline", &id, &uid, &a.ip);
+        return ok();
+    }
+    let edit = d.decision == "edit";
+    let user = load_user(&conn, &uid)?;
+    let space: String = conn.query_row("SELECT space_id FROM pages WHERE id=?1", [&id], |r| r.get(0))?;
+    if space_role(&conn, &user, &space).is_none() {
+        conn.execute(
+            "INSERT INTO space_members(space_id,user_id,role) VALUES(?1,?2,?3) ON CONFLICT(space_id,user_id) DO NOTHING",
+            params![space, uid, if edit { "editor" } else { "viewer" }],
+        )?;
+    }
+    for pid in ancestors(&conn, &id) {
+        let restricted = conn.query_row("SELECT 1 FROM page_restrictions WHERE page_id=?1 LIMIT 1", [&pid], |_| Ok(())).is_ok();
+        if restricted {
+            conn.execute(
+                "INSERT INTO page_restrictions(page_id,user_id,can_edit) VALUES(?1,?2,?3) ON CONFLICT(page_id,user_id) DO UPDATE SET can_edit=MAX(can_edit, excluded.can_edit)",
+                params![pid, uid, edit as i64],
+            )?;
+        }
+    }
+    conn.execute("UPDATE access_requests SET status='granted' WHERE id=?1", [&rid])?;
+    notify(&conn, &uid, "access", &format!("{} gave you access to “{title}”", a.user.name), if edit { "You can edit it." } else { "You can view it." }, &format!("#/page/{id}"));
+    audit(&conn, &a.user.id, "access.grant", &id, &format!("{uid} {}", if edit { "edit" } else { "view" }), &a.ip);
+    ok()
 }
 
 pub async fn star(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<Value> {

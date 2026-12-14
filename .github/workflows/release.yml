@@ -1,7 +1,9 @@
 name: Release
 
 # Builds the server image, desktop installers and mobile packages.
-# - Publishing a GitHub release (or pushing a v* tag) builds everything and attaches it to that release.
+# - Publishing a GitHub release builds everything and attaches it to that release.
+#   (Pushing a tag alone does not: publishing a release also creates a tag, and reacting to both
+#   started two runs that raced to upload the same files.)
 # - Running it manually with the tag of an existing release attaches the builds to that release.
 # - Running it manually without a tag only builds; files appear on the run page.
 on:
@@ -13,11 +15,14 @@ on:
         default: ""
   release:
     types: [published]
-  push:
-    tags: ["v*", "V*"]
 
 env:
-  TAG: ${{ inputs.tag || github.event.release.tag_name || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  TAG: ${{ inputs.tag || github.event.release.tag_name || '' }}
+
+# Never build the same release twice at once.
+concurrency:
+  group: release-${{ inputs.tag || github.event.release.tag_name || github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: write

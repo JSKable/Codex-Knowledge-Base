@@ -903,6 +903,7 @@ pub fn Editor(ed: Ed, can_edit: bool) -> impl IntoView {
         <MentionMenu ed=ed/>
         <BlockMenu ed=ed/>
         <FormatToolbar ed=ed/>
+        {can_edit.then(|| view! { <KeyboardBar ed=ed/> })}
     }
 }
 
@@ -1014,6 +1015,24 @@ fn BlockRow(ed: Ed, id: String, can_edit: bool, nums: Memo<HashMap<String, usize
             style=move || format!("--indent:{};{}", depth(), peers_here.get().first().map(|p| format!("--peer:{}", p.color)).unwrap_or_default())
             on:dragover=move |ev| { if can_edit { ev.prevent_default(); drag_over.set(true); } }
             on:dragleave=move |_| drag_over.set(false)
+            // touch: press and hold a block for its menu (move up/down, duplicate, turn into…)
+            on:pointerdown=move |ev: leptos::ev::PointerEvent| {
+                if !can_edit || ev.pointer_type() != "touch" { return; }
+                let (x, y) = (ev.client_x() as f64, ev.client_y() as f64);
+                let id = idv.get_value();
+                let gen = js_sys::Math::random();
+                LONG_PRESS.with(|l| l.set(gen));
+                set_timeout(move || {
+                    if LONG_PRESS.with(|l| l.get()) == gen {
+                        LONG_PRESS.with(|l| l.set(0.0));
+                        if let Some(n) = web_sys::window().map(|w| w.navigator()) { let _ = n.vibrate_with_duration(12); }
+                        let _ = ed.block_menu.try_set(Some((id, x.min(window_width() - 240.0).max(8.0), y + 8.0)));
+                    }
+                }, std::time::Duration::from_millis(550));
+            }
+            on:pointermove=move |ev: leptos::ev::PointerEvent| { if ev.pointer_type() == "touch" { LONG_PRESS.with(|l| l.set(0.0)); } }
+            on:pointerup=move |_| LONG_PRESS.with(|l| l.set(0.0))
+            on:pointercancel=move |_| LONG_PRESS.with(|l| l.set(0.0))
             on:drop=move |ev| {
                 ev.prevent_default();
                 drag_over.set(false);
@@ -1794,4 +1813,89 @@ fn FormatToolbar(ed: Ed) -> impl IntoView {
         })}
         {move || { let _ = c; }}
     }
+}
+
+thread_local! {
+    /// The pending long press: a random tag, or 0 when the finger moved or lifted.
+    static LONG_PRESS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+fn window_width() -> f64 {
+    web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).unwrap_or(800.0)
+}
+
+fn coarse_pointer() -> bool {
+    web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).map(|m| m.matches()).unwrap_or(false)
+}
+
+/// Send a key press to whatever is being edited (for the on-screen bar's indent buttons).
+fn press_key(key: &str, shift: bool) {
+    let Some(el) = document().active_element() else { return };
+    let init = web_sys::KeyboardEventInit::new();
+    init.set_key(key);
+    init.set_shift_key(shift);
+    init.set_bubbles(true);
+    init.set_cancelable(true);
+    if let Ok(ev) = web_sys::KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &init) {
+        let _ = el.dispatch_event(&ev);
+    }
+}
+
+/// On touch screens, formatting buttons that sit just above the on-screen keyboard while
+/// you're writing.
+#[component]
+fn KeyboardBar(ed: Ed) -> impl IntoView {
+    if !coarse_pointer() {
+        return ().into_any();
+    }
+    // distance from the bottom of the layout viewport to the top of the keyboard
+    let lift = RwSignal::new(0.0f64);
+    let measure = move || {
+        let Some(w) = web_sys::window() else { return };
+        let inner = w.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let vv = js_sys::Reflect::get(&w, &"visualViewport".into()).ok().filter(|v| !v.is_undefined());
+        let (h, top) = vv
+            .map(|v| (js_sys::Reflect::get(&v, &"height".into()).ok().and_then(|x| x.as_f64()).unwrap_or(inner), js_sys::Reflect::get(&v, &"offsetTop".into()).ok().and_then(|x| x.as_f64()).unwrap_or(0.0)))
+            .unwrap_or((inner, 0.0));
+        let _ = lift.try_set((inner - h - top).max(0.0));
+    };
+    if let Some(vv) = web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &"visualViewport".into()).ok()).and_then(|v| v.dyn_into::<web_sys::EventTarget>().ok()) {
+        let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(measure);
+        let _ = vv.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
+        let _ = vv.add_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
+        let f = send_wrapper::SendWrapper::new((vv, cb));
+        on_cleanup(move || {
+            let (vv, cb) = &*f;
+            let _ = vv.remove_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
+            let _ = vv.remove_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
+        });
+    }
+    let turn = move |kind: &'static str| {
+        if let Some(id) = ed.focused.get_untracked() {
+            let cur = ed.doc.blocks.with_untracked(|b| b.iter().find(|x| x.id == id).map(|x| x.kind.clone())).unwrap_or_default();
+            ed.turn_into(&id, if cur == kind { "p" } else { kind });
+        }
+    };
+    let b = move |label: &'static str, aria: &'static str, f: Box<dyn Fn() + 'static>| {
+        let f = send_wrapper::SendWrapper::new(f);
+        view! { <button class="kb-btn" aria-label=aria on:pointerdown=|ev| ev.prevent_default() on:mousedown=|ev| ev.prevent_default() on:click=move |_| (f)()>{label}</button> }
+    };
+    view! {
+        <Show when=move || ed.focused.get().is_some()>
+            <div class="keyboard-bar" role="toolbar" aria-label="Formatting" style=move || format!("bottom:{}px", lift.get())>
+                {b("B", "Bold", Box::new(|| exec("bold", "")))}
+                {b("I", "Italic", Box::new(|| exec("italic", "")))}
+                {b("H", "Heading", Box::new(move || turn("h2")))}
+                {b("•", "Bulleted list", Box::new(move || turn("bullet")))}
+                {b("☐", "To-do", Box::new(move || turn("todo")))}
+                {b("⇥", "Indent", Box::new(|| press_key("Tab", false)))}
+                {b("⇤", "Outdent", Box::new(|| press_key("Tab", true)))}
+                {b("🔗", "Link", Box::new(|| { if let Some(u) = prompt("Link URL", "https://") { exec("createLink", &u); } }))}
+                {b("↶", "Undo", Box::new(move || { if !ed.undo() { exec("undo", ""); } }))}
+                <span class="grow"></span>
+                {b("⌄", "Hide keyboard", Box::new(|| { if let Some(el) = document().active_element().and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) { let _ = el.blur(); } }))}
+            </div>
+        </Show>
+    }
+    .into_any()
 }

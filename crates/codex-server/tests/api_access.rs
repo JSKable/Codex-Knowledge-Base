@@ -27,8 +27,15 @@ impl Drop for TempDir {
 
 impl App {
     fn new() -> App {
+        Self::with_demo(false)
+    }
+
+    /// With the demo workspace a fresh install gets on first launch.
+    fn with_demo(seed: bool) -> App {
         let dir = std::env::temp_dir().join(format!("codex-api-test-{}", codex_server::db::uid()));
-        let st = codex_server::build_state(codex_server::Config::for_tests(dir.clone())).unwrap();
+        let mut cfg = codex_server::Config::for_tests(dir.clone());
+        cfg.seed_demo = seed;
+        let st = codex_server::build_state(cfg).unwrap();
         App { router: codex_server::router(st.clone()), st, _dir: TempDir(dir) }
     }
 
@@ -688,4 +695,72 @@ async fn answer_feedback_is_counted_for_admins() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!((v["up"].as_i64(), v["down"].as_i64()), (Some(2), Some(1)));
     assert_eq!(v["recent"][0]["question"], "Where is the runbook?");
+}
+
+#[tokio::test]
+async fn sample_content_can_be_removed_but_peoples_pages_stay() {
+    let app = App::with_demo(true);
+    let (admin, _) = app.admin().await;
+    // the first admin takes ownership of the demo, so it's tracked separately
+    let (s, v) = app.get("/api/admin/sample-content", Some(&admin)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let n = v["pages"].as_i64().unwrap();
+    assert!(n > 3, "{v}");
+    // someone writes a page under a demo page, and a page in their own space
+    let (_, spaces) = app.get("/api/spaces", Some(&admin)).await;
+    let demo_space = spaces.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (_, tree) = app.get(&format!("/api/spaces/{demo_space}/tree"), Some(&admin)).await;
+    let demo_page = tree[0]["id"].as_str().unwrap().to_string();
+    let mine = app.page(&admin, &demo_space, Some(&demo_page), "My real notes").await;
+    let own_space = app.space(&admin, "Mine").await;
+    let other = app.page(&admin, &own_space, None, "Other notes").await;
+
+    let (_, bob) = (0, app.user(&admin, "bob@example.com", "member").await.0);
+    assert_eq!(app.call(axum::http::Method::DELETE, "/api/admin/sample-content", Some(&bob), None).await.0, StatusCode::FORBIDDEN);
+    let (s, v) = app.call(axum::http::Method::DELETE, "/api/admin/sample-content", Some(&admin), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["pages"].as_i64(), Some(n));
+
+    assert!(!app.can_view(&admin, &demo_page).await);
+    assert!(app.can_view(&admin, &mine).await && app.can_view(&admin, &other).await);
+    // the space with a real page in it stays; the page moved to its top level
+    let (_, tree) = app.get(&format!("/api/spaces/{demo_space}/tree"), Some(&admin)).await;
+    let ids: Vec<&str> = tree.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![mine.as_str()]);
+    assert!(tree[0]["parent_id"].is_null());
+    let (_, v) = app.get("/api/admin/sample-content", Some(&admin)).await;
+    assert_eq!(v["pages"].as_i64(), Some(0));
+    // empty demo spaces are gone
+    let (_, spaces) = app.get("/api/spaces", Some(&admin)).await;
+    assert_eq!(spaces.as_array().unwrap().len(), 2, "{spaces}");
+}
+
+#[tokio::test]
+async fn audit_log_filters_by_person_action_and_time() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (_, bob_id) = app.user(&admin, "bob@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    app.page(&admin, &sp, None, "Notes").await;
+    let (s, v) = app.get(&format!("/api/admin/audit?actor={admin_id}"), Some(&admin)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.as_array().unwrap().iter().all(|e| e["actor"] == "Ada Admin"), "{v}");
+    let (_, v) = app.get("/api/admin/audit?action=user.", Some(&admin)).await;
+    assert!(!v.as_array().unwrap().is_empty() && v.as_array().unwrap().iter().all(|e| e["action"].as_str().unwrap().starts_with("user.")), "{v}");
+    let (_, acts) = app.get("/api/admin/audit/actions", Some(&admin)).await;
+    assert!(acts.as_array().unwrap().iter().any(|a| a.as_str().unwrap().starts_with("user.")), "{acts}");
+    let _ = bob_id;
+    // nothing from the future
+    let (_, v) = app.get("/api/admin/audit?days=1", Some(&admin)).await;
+    assert!(!v.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn template_previews_show_the_starting_blocks() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (s, v) = app.get("/api/templates/meeting/preview", Some(&admin)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v.as_array().unwrap().iter().any(|b| b["text"] == "Agenda"), "{v}");
+    assert_eq!(app.get("/api/templates/nope/preview", Some(&admin)).await.0, StatusCode::NOT_FOUND);
 }

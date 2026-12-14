@@ -55,7 +55,7 @@ pub fn HistoryPanel(page_id: String, can_edit: bool, on_restore: Callback<()>, o
             <button class="icon-btn" on:click=move |_| on_close.run(())><Icon name="x"/></button>
         </div>
         {move || match versions.get() {
-            None => view! { <div class="skeleton"></div> }.into_any(),
+            None => view! { <Skeleton kind="list" rows=5/> }.into_any(),
             Some(v) if v.is_empty() => view! { <div class="empty sm">"No published versions yet. Publish the page to start its history."</div> }.into_any(),
             Some(v) => {
                 let v2 = v.clone();

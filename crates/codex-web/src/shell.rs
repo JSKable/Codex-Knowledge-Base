@@ -2,6 +2,7 @@ use crate::{api, icons::Icon, state::*};
 use codex_core::*;
 use leptos::prelude::*;
 use std::collections::HashMap;
+use wasm_bindgen::JsCast;
 
 #[component]
 pub fn Shell() -> impl IntoView {
@@ -12,6 +13,15 @@ pub fn Shell() -> impl IntoView {
         let r = c.route.get();
         if prev.is_some_and(|p| p != r) && crate::swipe::is_mobile() {
             c.sidebar_open.set(false);
+        }
+        r
+    });
+    // Tell screen readers where they are after moving between pages (the title is set by
+    // the page once it has loaded).
+    Effect::new(move |prev: Option<Route>| {
+        let r = c.route.get();
+        if prev.is_some_and(|p| p != r) {
+            set_timeout(|| announce(&document().title()), std::time::Duration::from_millis(700));
         }
         r
     });
@@ -37,13 +47,19 @@ pub fn Shell() -> impl IntoView {
     };
     view! {
         <div class="app" class:sidebar-collapsed=move || !c.sidebar_open.get() class:resizing=move || resizing.get() style=move || format!("--sidebar-w:{}px", sidebar_w.get())>
+            <a class="skip-link" href="#main-content" on:click=move |ev| {
+                ev.prevent_default();
+                if let Some(m) = document().get_element_by_id("main-content").and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok()) { let _ = m.focus(); }
+            }>"Skip to content"</a>
+            <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
             <Sidebar/>
             <div class="sidebar-resize" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize · double-click to reset"
                 on:pointerdown=start_resize on:dblclick=move |_| { sidebar_w.set(264); api::store_del("codex.sidebar.w"); }></div>
             <div class="sidebar-scrim" on:click=move |_| c.sidebar_open.set(false)></div>
             <div class="main">
                 <Topbar/>
-                <main class="content">
+                <PullToRefresh/>
+                <main class="content" id="main-content" tabindex="-1">
                     {move || match c.route.get() {
                         Route::Home => view! { <crate::home::Home/> }.into_any(),
                         Route::Portal => view! { <crate::home::Portal/> }.into_any(),
@@ -61,6 +77,7 @@ pub fn Shell() -> impl IntoView {
                     }}
                 </main>
             </div>
+            <BottomTabs/>
             <Show when=move || c.palette.get()>
                 <crate::palette::Palette/>
             </Show>
@@ -511,12 +528,14 @@ fn NewPageModal() -> impl IntoView {
                     on:input=move |ev| title.set(event_target_value(&ev))
                     on:keydown=move |ev| if ev.key() == "Enter" { create() } />
                 <div class="label-sm">"Template"</div>
+                <div class="template-gallery">
                 <div class="template-grid">
                     <For each={move || templates.get().into_iter().filter(|t| t.kind == kind.get()).collect::<Vec<_>>()} key=|t| t.id.clone() children=move |t: Template| {
                             let id = t.id.clone();
                             let id2 = t.id.clone();
                             view! {
-                                <button class="template" class:active=move || tpl.get() == id on:click=move |_| tpl.set(id2.clone())>
+                                <button class="template" class:active={ let id = id.clone(); move || tpl.get() == id } aria-pressed=move || (tpl.get() == id).to_string() on:click=move |_| tpl.set(id2.clone())
+                                    on:dblclick=move |_| create()>
                                     <span class="template-icon">{t.icon.clone()}</span>
                                     <span class="template-name">{t.name.clone()}</span>
                                     <span class="template-desc">{t.description.clone()}</span>
@@ -524,11 +543,129 @@ fn NewPageModal() -> impl IntoView {
                             }
                         }/>
                 </div>
+                <TemplatePreview tpl=tpl kind=kind templates=templates/>
+                </div>
                 <div class="modal-foot">
                     <button class="btn ghost" on:click=move |_| c.new_page.set(None)>"Cancel"</button>
                     <button class="btn primary" on:click=move |_| create()>"Create"</button>
                 </div>
             </div>
+        </div>
+    }
+}
+
+/// What the chosen template starts with: its blocks for pages, a description otherwise.
+#[component]
+fn TemplatePreview(tpl: RwSignal<String>, kind: RwSignal<String>, templates: RwSignal<Vec<Template>>) -> impl IntoView {
+    let blocks = RwSignal::new(None::<Vec<Block>>);
+    let cache = StoredValue::new(std::collections::HashMap::<String, Vec<Block>>::new());
+    Effect::new(move |_| {
+        let id = tpl.get();
+        let k = kind.get();
+        if k != "page" && k != "live" {
+            blocks.set(None);
+            return;
+        }
+        if let Some(b) = cache.with_value(|c| c.get(&id).cloned()) {
+            blocks.set(Some(b));
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            if let Ok(b) = api::get::<Vec<Block>>(&format!("/api/templates/{id}/preview")).await {
+                cache.update_value(|c| {
+                    c.insert(id.clone(), b.clone());
+                });
+                if tpl.get_untracked() == id {
+                    let _ = blocks.try_set(Some(b));
+                }
+            }
+        });
+    });
+    view! {
+        <aside class="template-preview" aria-label="Template preview" aria-live="polite">
+            {move || {
+                let t = templates.get().into_iter().find(|t| t.id == tpl.get());
+                let head = t.as_ref().map(|t| view! { <div class="tp-head"><span class="template-icon">{t.icon.clone()}</span><div><b>{t.name.clone()}</b><div class="muted xs">{t.description.clone()}</div></div></div> });
+                let body = match blocks.get() {
+                    Some(b) if b.is_empty() => view! { <p class="muted sm">"An empty page — start typing, or press / for blocks."</p> }.into_any(),
+                    Some(b) => view! { <div class="tp-body"><crate::blocks_view::BlocksView blocks=b/></div> }.into_any(),
+                    None => view! { <p class="muted sm tp-other">{match kind.get().as_str() {
+                        "whiteboard" => "Opens as a canvas with this layout ready to fill in. You can add more templates from the board's toolbar.",
+                        "database" => "Creates a table you can also view as a board, calendar or timeline.",
+                        _ => "",
+                    }}</p> }.into_any(),
+                };
+                view! { {head}{body} }
+            }}
+        </aside>
+    }
+}
+
+/// Phones: the main places one tap away at the bottom of the screen.
+#[component]
+fn BottomTabs() -> impl IntoView {
+    let c = ctx();
+    let tab = move |href: &'static str, icon: &'static str, label: &'static str, on: fn(&Route) -> bool| {
+        view! {
+            <a class="tab" class:active=move || on(&c.route.get()) aria-current=move || on(&c.route.get()).then_some("page") href=href>
+                <Icon name=icon size=21/><span>{label}</span>
+            </a>
+        }
+    };
+    view! {
+        <nav class="bottom-tabs" aria-label="Main">
+            {tab("#/", "home", "Home", |r| matches!(r, Route::Home))}
+            {tab("#/search", "search", "Search", |r| matches!(r, Route::Search(_)))}
+            {move || c.ai_enabled().then(|| tab("#/ai", "sparkles", "Ask AI", |r| matches!(r, Route::Ai(_))))}
+            <a class="tab" class:active=move || matches!(c.route.get(), Route::Inbox) href="#/inbox">
+                <span class="tab-icon"><Icon name="bell" size=21/>
+                    {move || (c.unread.get() > 0).then(|| view! { <span class="tab-badge" aria-label=format!("{} unread", c.unread.get())>{c.unread.get().min(99)}</span> })}
+                </span>
+                <span>"Inbox"</span>
+            </a>
+            <button class="tab" aria-label="Spaces and pages" aria-expanded=move || c.sidebar_open.get().to_string() on:click=move |_| c.sidebar_open.update(|o| *o = !*o)>
+                <Icon name="menu" size=21/><span>"Browse"</span>
+            </button>
+        </nav>
+    }
+}
+
+/// Touch screens: pull down at the top of a page to reload it.
+#[component]
+fn PullToRefresh() -> impl IntoView {
+    let c = ctx();
+    let pull = RwSignal::new(0.0f64);
+    let start = StoredValue::new(None::<f64>);
+    let content = || document().get_element_by_id("main-content");
+    let down = window_event_listener(leptos::ev::touchstart, move |ev| {
+        let at_top = content().map(|e| e.scroll_top() <= 0).unwrap_or(false);
+        let in_canvas = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()).and_then(|e| e.closest(".wb-wrap, .modal, .sidebar, textarea, [contenteditable=true]").ok().flatten()).is_some();
+        start.set_value((at_top && !in_canvas && ev.touches().length() == 1).then(|| ev.touches().get(0).map(|t| t.client_y() as f64).unwrap_or(0.0)));
+    });
+    let mv = window_event_listener(leptos::ev::touchmove, move |ev| {
+        let Some(y0) = start.get_value() else { return };
+        let y = ev.touches().get(0).map(|t| t.client_y() as f64).unwrap_or(y0);
+        pull.set(((y - y0) * 0.5).clamp(0.0, 90.0));
+    });
+    let up = window_event_listener(leptos::ev::touchend, move |_| {
+        if start.get_value().is_some() && pull.get_untracked() >= 70.0 {
+            // re-render the current page (it loads afresh), and refresh the sidebar and badges
+            c.route.set(c.route.get_untracked());
+            c.tree_rev.update(|v| *v += 1);
+            c.refresh_spaces();
+            announce("Refreshed");
+        }
+        start.set_value(None);
+        pull.set(0.0);
+    });
+    on_cleanup(move || {
+        down.remove();
+        mv.remove();
+        up.remove();
+    });
+    view! {
+        <div class="ptr" aria-hidden="true" class:ready={move || pull.get() >= 70.0} style=move || format!("height:{}px;opacity:{}", pull.get(), (pull.get() / 70.0).min(1.0))>
+            <Icon name="refresh" size=18/><span>{move || if pull.get() >= 70.0 { "Release to refresh" } else { "Pull to refresh" }}</span>
         </div>
     }
 }

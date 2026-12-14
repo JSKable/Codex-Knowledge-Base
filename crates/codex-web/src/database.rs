@@ -285,11 +285,17 @@ impl DbCtx {
 
     fn delete_row(&self, rid: &str) {
         let (id, rid) = (self.id.get_value(), rid.to_string());
+        let gone = self.data.with_untracked(|d| d.rows.iter().find(|r| r.id == rid).cloned());
         self.data.update(|d| d.rows.retain(|r| r.id != rid));
         let reload = self.reload;
+        let me = *self;
         spawn(async move {
             let _: Value = api::del(&format!("/api/db/{id}/rows/{rid}")).await?;
             reload.update(|r| *r += 1);
+            if let Some(row) = gone {
+                let values: serde_json::Map<String, Value> = row.values.clone().into_iter().collect();
+                ctx().toast_action("ok", "Row deleted", "Undo", Callback::new(move |_| me.add_row(values.clone(), false)));
+            }
             Ok(())
         });
     }
@@ -458,7 +464,7 @@ pub fn DatabaseView(page: PageFull, room: Room, #[prop(default = None)] open_row
             </div>
             <SelectionBar db=db/>
             {move || if !loaded.get() {
-                view! { <div class="skeleton"></div><div class="skeleton"></div> }.into_any()
+                view! { <Skeleton kind="table" rows=6/> }.into_any()
             } else {
                 match kind.get().as_str() {
                     "board" => view! { <BoardView db=db rows=rows/> }.into_any(),
@@ -1647,7 +1653,7 @@ fn RowModal(db: DbCtx, rid: String) -> impl IntoView {
                         view! {
                             <div class="panel-head">
                                 <h2 class="grow">{title}</h2>
-                                {db.can_edit.then(|| view! { <button class="icon-btn danger" title="Delete row" on:click=move |_| { if confirm("Delete this row?") { db.delete_row(&ridv.get_value()); close(); } }><Icon name="trash"/></button> })}
+                                {db.can_edit.then(|| view! { <button class="icon-btn danger" title="Delete row" on:click=move |_| { db.delete_row(&ridv.get_value()); close(); }><Icon name="trash"/></button> })}
                                 <button class="icon-btn" on:click=move |_| close()><Icon name="x"/></button>
                             </div>
                             <div class="row-props">

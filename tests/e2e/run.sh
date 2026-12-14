@@ -58,4 +58,8 @@ echo "== phone layout"
 start 8097 "$OUT/data-mobile"
 node tests/e2e/mobile.js http://127.0.0.1:8097/
 
+echo "== onboarding, phones, accessibility, admin"
+start 8096 "$OUT/data-polish"
+node tests/e2e/polish.js http://127.0.0.1:8096/ "$OUT"
+
 echo "all end-to-end tests passed"

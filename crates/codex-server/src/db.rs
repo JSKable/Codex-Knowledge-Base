@@ -176,6 +176,23 @@ pub fn json_col<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
 /// Tables and columns added after the first release: created when missing, so existing
 /// databases upgrade in place.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let had_samples: bool = conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sample_content'")?.exists([])?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sample_content (kind TEXT NOT NULL, id TEXT PRIMARY KEY);",
+    )?;
+    if !had_samples {
+        // Workspaces seeded before this table existed: the demo spaces and pages are the
+        // ones made in the first moments, before anyone signed up.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO sample_content (kind, id)
+               SELECT 'space', id FROM spaces WHERE key IN ('ENG','PROD','PPL')
+                 AND created_at <= (SELECT MIN(created_at) FROM spaces) + 10000;
+             INSERT OR IGNORE INTO sample_content (kind, id)
+               SELECT 'page', p.id FROM pages p WHERE p.space_id IN (SELECT id FROM sample_content WHERE kind='space')
+                 AND p.created_at <= (SELECT MIN(created_at) FROM spaces) + 10000
+;",
+        )?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS watches (
            page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,

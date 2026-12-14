@@ -210,23 +210,79 @@ pub async fn put_settings(State(st): State<S>, a: Auth, Json(body): Json<Value>)
 pub struct AuditQ {
     q: Option<String>,
     limit: Option<i64>,
+    /// user id of whoever did it
+    actor: Option<String>,
+    /// action prefix, e.g. "page" or "user.role"
+    action: Option<String>,
+    /// only the last N days
+    days: Option<String>,
 }
 
 pub async fn audit_list(State(st): State<S>, a: Auth, Query(q): Query<AuditQ>) -> R<Vec<AuditEntry>> {
     require_admin(&a)?;
     let conn = st.db();
     let like = format!("%{}%", q.q.unwrap_or_default());
+    let actor = q.actor.filter(|s| !s.is_empty()).unwrap_or_default();
+    let action = format!("{}%", q.action.unwrap_or_default());
+    let since = q.days.as_deref().and_then(|d| d.parse::<i64>().ok()).filter(|d| *d > 0).map(|d| db::now() - d * 86_400_000).unwrap_or(0);
     let mut stmt = conn.prepare(
         "SELECT l.id, l.at, COALESCE(u.name, l.actor), l.action, l.target, l.detail, l.ip, l.hash FROM audit_log l LEFT JOIN users u ON u.id=l.actor
-         WHERE l.action LIKE ?1 OR l.detail LIKE ?1 OR l.target LIKE ?1 OR u.name LIKE ?1 ORDER BY l.id DESC LIMIT ?2",
+         WHERE (l.action LIKE ?1 OR l.detail LIKE ?1 OR l.target LIKE ?1 OR u.name LIKE ?1)
+           AND (?3 = '' OR l.actor = ?3) AND l.action LIKE ?4 AND l.at >= ?5
+         ORDER BY l.id DESC LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map(params![like, q.limit.unwrap_or(200)], |r| {
+        .query_map(params![like, q.limit.unwrap_or(200).clamp(1, 2000), actor, action, since], |r| {
             Ok(AuditEntry { id: r.get(0)?, at: r.get(1)?, actor: r.get(2)?, action: r.get(3)?, target: r.get(4)?, detail: r.get(5)?, ip: r.get(6)?, hash: r.get(7)? })
         })?
         .flatten()
         .collect();
     Ok(Json(rows))
+}
+
+/// The kinds of action in the log, for the filter menu.
+pub async fn audit_actions(State(st): State<S>, a: Auth) -> R<Vec<String>> {
+    require_admin(&a)?;
+    let conn = st.db();
+    let mut stmt = conn.prepare("SELECT DISTINCT action FROM audit_log ORDER BY action")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.flatten().collect();
+    Ok(Json(rows))
+}
+
+/// How much of the demo workspace made on first launch is still there.
+pub async fn sample_content(State(st): State<S>, a: Auth) -> R<Value> {
+    require_admin(&a)?;
+    let conn = st.db();
+    let pages: i64 = conn.query_row("SELECT COUNT(*) FROM pages WHERE id IN (SELECT id FROM sample_content WHERE kind='page')", [], |r| r.get(0))?;
+    let spaces: i64 = conn.query_row("SELECT COUNT(*) FROM spaces WHERE id IN (SELECT id FROM sample_content WHERE kind='space')", [], |r| r.get(0))?;
+    Ok(Json(json!({ "pages": pages, "spaces": spaces })))
+}
+
+/// Remove the demo pages. Pages people made inside them are kept: they move to the top of
+/// their space. Demo spaces go too once nothing is left in them.
+pub async fn remove_sample_content(State(st): State<S>, a: Auth) -> R<Value> {
+    require_admin(&a)?;
+    let conn = st.db();
+    let tx = conn.unchecked_transaction()?;
+    let seeded: Vec<String> = tx.prepare("SELECT id FROM pages WHERE id IN (SELECT id FROM sample_content WHERE kind='page')")?.query_map([], |r| r.get(0))?.flatten().collect();
+    // keep people's own pages: lift them out from under demo pages
+    tx.execute(
+        "UPDATE pages SET parent_id=NULL WHERE id NOT IN (SELECT id FROM sample_content WHERE kind='page') AND parent_id IN (SELECT id FROM sample_content WHERE kind='page')",
+        [],
+    )?;
+    for id in &seeded {
+        tx.execute("DELETE FROM search_idx WHERE page_id=?1", [id])?;
+        tx.execute("DELETE FROM vectors WHERE page_id=?1", [id])?;
+        tx.execute("DELETE FROM pages WHERE id=?1", [id])?;
+    }
+    let spaces = tx.execute(
+        "DELETE FROM spaces WHERE id IN (SELECT id FROM sample_content WHERE kind='space') AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.space_id=spaces.id)",
+        [],
+    )?;
+    tx.execute("DELETE FROM sample_content WHERE id NOT IN (SELECT id FROM pages) AND id NOT IN (SELECT id FROM spaces)", [])?;
+    tx.commit()?;
+    audit(&conn, &a.user.id, "workspace.remove_samples", "", &format!("{} pages, {spaces} spaces", seeded.len()), &a.ip);
+    Ok(Json(json!({ "pages": seeded.len(), "spaces": spaces })))
 }
 
 /// Recompute the hash chain; any edited or deleted row breaks it.

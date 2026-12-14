@@ -184,9 +184,11 @@ pub fn Whiteboard(page: PageFull, room: Room) -> impl IntoView {
     }
 
     let measure = move || {
-        if let Some(r) = svg_ref.get_untracked().map(|s| s.get_bounding_client_rect()) {
-            if r.width() > 0.0 {
-                let _ = view_size.try_set((r.width(), r.height()));
+        // layout size, not the on-screen (possibly zoomed) size
+        if let Some(svg) = svg_ref.get_untracked() {
+            let (w, h) = (svg.client_width() as f64, svg.client_height() as f64);
+            if w > 0.0 {
+                let _ = view_size.try_set((w, h));
             }
         }
     };
@@ -357,15 +359,18 @@ pub fn Whiteboard(page: PageFull, room: Room) -> impl IntoView {
         })
     };
 
-    let to_world = move |cx: f64, cy: f64| -> (f64, f64) {
-        let rect = svg_ref.get_untracked().map(|s| s.get_bounding_client_rect());
-        let (l, t) = rect.map(|r| (r.left(), r.top())).unwrap_or((0.0, 0.0));
-        ((cx - l - vx.get_untracked()) / zoom.get_untracked(), (cy - t - vy.get_untracked()) / zoom.get_untracked())
-    };
+    // Pointer position inside the canvas in its own CSS pixels. With the text-size setting
+    // the page is CSS-zoomed, and pointer coordinates are then in zoomed pixels.
     let to_local = move |cx: f64, cy: f64| -> (f64, f64) {
-        let rect = svg_ref.get_untracked().map(|s| s.get_bounding_client_rect());
-        let (l, t) = rect.map(|r| (r.left(), r.top())).unwrap_or((0.0, 0.0));
-        (cx - l, cy - t)
+        let Some(svg) = svg_ref.get_untracked() else { return (cx, cy) };
+        let r = svg.get_bounding_client_rect();
+        let w = svg.client_width() as f64;
+        let k = if w > 0.0 && r.width() > 0.0 { r.width() / w } else { 1.0 };
+        ((cx - r.left()) / k, (cy - r.top()) / k)
+    };
+    let to_world = move |cx: f64, cy: f64| -> (f64, f64) {
+        let (lx, ly) = to_local(cx, cy);
+        ((lx - vx.get_untracked()) / zoom.get_untracked(), (ly - vy.get_untracked()) / zoom.get_untracked())
     };
     let view_center = move || {
         let (w, h) = view_size.get_untracked();

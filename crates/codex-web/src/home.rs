@@ -73,6 +73,7 @@ pub fn Home() -> impl IntoView {
                 view! {
                     {d.announcements.iter().filter(|a| a.pinned || a.severity == "critical").take(2).cloned().map(|a| view! { <AnnouncementBanner a=a/> }).collect_view()}
                     <GetStarted data=d.clone()/>
+                    {is_admin().then(|| view! { <crate::admin::SampleContent/> })}
                     <div class="dash-grid">
                         // Only sections with something in them; an empty dashboard is the
                         // Get started card above.
@@ -118,7 +119,7 @@ pub fn Home() -> impl IntoView {
                     </div>
                 }
             })}
-            <Show when=move || data.get().is_none()><div class="skeleton-grid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div></Show>
+            <Show when=move || data.get().is_none()><Skeleton kind="cards"/></Show>
         </div>
     }
 }
@@ -198,6 +199,7 @@ fn GetStarted(data: HomeData) -> impl IntoView {
         return ().into_any();
     }
     let first_space = move || c.spaces.get_untracked().into_iter().find(|s| s.my_role == "admin" || s.my_role == "editor").map(|s| s.id);
+    let inviting = RwSignal::new(false);
     view! {
         <Show when=move || !dismissed.get()>
             <section class="card get-started">
@@ -214,7 +216,7 @@ fn GetStarted(data: HomeData) -> impl IntoView {
                         let go = move |_| match action {
                             "new" => if let Some(s) = first_space() { c.new_page.set(Some((s, None))) },
                             "search" => c.palette.set(true),
-                            "invite" => navigate("/admin/users"),
+                            "invite" => inviting.update(|v| *v = !*v),
                             _ => navigate("/portal"),
                         };
                         view! {
@@ -225,6 +227,9 @@ fn GetStarted(data: HomeData) -> impl IntoView {
                         }
                     }).collect_view()}
                 </div>
+                <Show when=move || inviting.get()>
+                    <InviteForm/>
+                </Show>
             </section>
         </Show>
     }
@@ -368,6 +373,77 @@ pub fn PresenceStack(
                     {(extra > 0).then(|| view! { <span class="presence-more" data-tip=names_extra>{format!("+{extra}")}</span> })}
                 }
             }}
+        </div>
+    }
+}
+
+fn is_admin() -> bool {
+    ctx().user.get_untracked().map(|u| u.is_admin()).unwrap_or(false)
+}
+
+/// Add teammates without leaving Home: each gets a temporary password to pass on.
+#[component]
+fn InviteForm() -> impl IntoView {
+    let email = RwSignal::new(String::new());
+    let name = RwSignal::new(String::new());
+    let role = RwSignal::new("member".to_string());
+    let made = RwSignal::new(Vec::<(String, String)>::new());
+    let busy = RwSignal::new(false);
+    let input = NodeRef::<leptos::html::Input>::new();
+    Effect::new(move |_| {
+        if let Some(i) = input.get() {
+            let _ = i.focus();
+        }
+    });
+    let send = move || {
+        let e = email.get_untracked().trim().to_string();
+        if !e.contains('@') {
+            ctx().err("Enter their email address");
+            return;
+        }
+        let n = name.get_untracked().trim().to_string();
+        let n = if n.is_empty() { e.split('@').next().unwrap_or("").to_string() } else { n };
+        busy.set(true);
+        let body = serde_json::json!({ "email": e, "name": n, "role": role.get_untracked() });
+        spawn(async move {
+            let r: Result<serde_json::Value, String> = api::post("/api/admin/users", &body).await;
+            busy.set(false);
+            let r = r?;
+            made.update(|m| m.push((r["user"]["email"].as_str().unwrap_or("").to_string(), r["temporary_password"].as_str().unwrap_or("").to_string())));
+            email.set(String::new());
+            name.set(String::new());
+            if let Ok(u) = api::get::<Vec<User>>("/api/users").await {
+                ctx().users.set(u);
+            }
+            Ok(())
+        });
+    };
+    view! {
+        <div class="invite-form">
+            <div class="row gap wrap">
+                <input node_ref=input class="input grow" type="email" placeholder="teammate@company.com" aria-label="Email" prop:value=move || email.get()
+                    on:input=move |ev| email.set(event_target_value(&ev)) on:keydown=move |ev| if ev.key() == "Enter" { send() }/>
+                <input class="input" placeholder="Name (optional)" aria-label="Name" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))
+                    on:keydown=move |ev| if ev.key() == "Enter" { send() }/>
+                <select class="input" aria-label="Role" on:change=move |ev| role.set(event_target_value(&ev))>
+                    <option value="member">"Member"</option>
+                    <option value="guest">"Guest"</option>
+                    <option value="admin">"Admin"</option>
+                </select>
+                <button class="btn primary" disabled=move || busy.get() on:click=move |_| send()>"Add"</button>
+            </div>
+            <For each=move || made.get() key=|m| m.0.clone() children=move |(e, p): (String, String)| {
+                let p2 = p.clone();
+                let msg = format!("Codex: sign in as {e} with the temporary password {p}, then change it in Settings.");
+                view! {
+                    <div class="invite-made">
+                        <span>"✅ "<b>{e.clone()}</b>" — temporary password "<code>{p}</code></span>
+                        <button class="btn xs" on:click=move |_| { copy_text(&p2); ctx().ok("Password copied"); }>"Copy password"</button>
+                        <button class="btn xs ghost" on:click=move |_| { copy_text(&msg); ctx().ok("Invitation copied — paste it to them privately"); }>"Copy invitation"</button>
+                    </div>
+                }
+            }/>
+            <p class="muted xs">"Share passwords privately. With single sign-on set up, people can also sign in with your company account."</p>
         </div>
     }
 }

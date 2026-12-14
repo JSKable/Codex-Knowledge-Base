@@ -10,7 +10,7 @@
 //! header moves it to the end of that space's top level.
 
 use crate::{api, state::*};
-use codex_core::PageMeta;
+use codex_core::{PageFull, PageMeta};
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -159,7 +159,9 @@ fn install() {
     on(
         "click",
         Closure::new(|e: web_sys::Event| {
-            if SUPPRESS_CLICK.with(|s| s.get()) {
+            // only clicks on the tree itself (e.g. an Undo toast right after a drop is fine)
+            let in_tree = e.target().and_then(|t| t.dyn_into::<Element>().ok()).and_then(|t| t.closest(".sidebar").ok().flatten()).is_some();
+            if in_tree && SUPPRESS_CLICK.with(|s| s.get()) {
                 e.prevent_default();
                 e.stop_propagation();
             }
@@ -363,9 +365,34 @@ fn send(page: String, spot: DropSpot) {
         api::store_set(&format!("codex.open.{t}"), "1");
     }
     spawn(async move {
+        // remember where it was, so the move can be undone
+        let back = where_it_is(&page).await;
         let body = serde_json::json!({ "target": spot.target, "space_id": spot.space, "position": spot.position });
-        let _: PageMeta = api::post(&format!("/api/pages/{page}/move"), &body).await?;
+        let moved: PageMeta = api::post(&format!("/api/pages/{page}/move"), &body).await?;
         ctx().tree_rev.update(|v| *v += 1);
+        if let Some(back) = back {
+            ctx().toast_action("ok", format!("Moved “{}”", moved.title), "Undo", Callback::new(move |_| {
+                let (page, back) = (page.clone(), back.clone());
+                spawn(async move {
+                    let _: PageMeta = api::post(&format!("/api/pages/{page}/move"), &back).await?;
+                    ctx().tree_rev.update(|v| *v += 1);
+                    Ok(())
+                });
+            }));
+        }
         Ok(())
     });
+}
+
+/// A move request that would put the page back where it is now: after its previous
+/// sibling, or first under its parent.
+async fn where_it_is(page: &str) -> Option<serde_json::Value> {
+    let full: PageFull = api::get(&format!("/api/pages/{page}")).await.ok()?;
+    let m = full.meta;
+    let tree: Vec<PageMeta> = api::get(&format!("/api/spaces/{}/tree", m.space_id)).await.ok()?;
+    let prev = tree.iter().filter(|p| p.parent_id == m.parent_id && p.id != m.id && p.pos < m.pos).max_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap_or(std::cmp::Ordering::Equal));
+    Some(match prev {
+        Some(p) => serde_json::json!({ "target": p.id, "space_id": m.space_id, "position": "after" }),
+        None => serde_json::json!({ "target": m.parent_id, "space_id": m.space_id, "position": "inside_start" }),
+    })
 }

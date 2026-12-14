@@ -24,25 +24,38 @@ pub fn Admin(tab: String) -> impl IntoView {
         ("backups", "archive", "Backups"),
     ];
     let cur = tab.clone();
+    let title = tabs.iter().find(|t| t.0 == tab.as_str()).map(|t| t.2).unwrap_or("People");
     view! {
-        <div class="page-wrap wide">
+        <div class="page-wrap wide admin-page">
             <h1>"Admin"</h1>
-            <div class="tabs">
-                {tabs.into_iter().map(|(k, i, l)| view! { <a class:active=cur == k href=format!("#/admin/{k}")><Icon name=i size=14/>{l}</a> }).collect_view()}
+            <div class="admin-layout">
+                <nav class="admin-nav" aria-label="Admin sections">
+                    {tabs.into_iter().map(|(k, i, l)| {
+                        let on = cur == k || (k == "users" && !tabs_has(&cur));
+                        view! { <a class:active=on aria-current=on.then_some("page") href=format!("#/admin/{k}")><Icon name=i size=15/><span>{l}</span></a> }
+                    }).collect_view()}
+                </nav>
+                <section class="admin-main" aria-label=title>
+                    <h2 class="admin-title">{title}</h2>
+                    {match tab.as_str() {
+                        "security" => view! { <Security/> }.into_any(),
+                        "identity" => view! { <Identity/> }.into_any(),
+                        "audit" => view! { <Audit/> }.into_any(),
+                        "breakglass" => view! { <BreakGlassLog/> }.into_any(),
+                        "integrations" => view! { <Integrations/> }.into_any(),
+                        "rings" => view! { <Rings/> }.into_any(),
+                        "backups" => view! { <Backups/> }.into_any(),
+                        _ => view! { <Users/> }.into_any(),
+                    }}
+                </section>
             </div>
-            {match tab.as_str() {
-                "security" => view! { <Security/> }.into_any(),
-                "identity" => view! { <Identity/> }.into_any(),
-                "audit" => view! { <Audit/> }.into_any(),
-                "breakglass" => view! { <BreakGlassLog/> }.into_any(),
-                "integrations" => view! { <Integrations/> }.into_any(),
-                "rings" => view! { <Rings/> }.into_any(),
-                "backups" => view! { <Backups/> }.into_any(),
-                _ => view! { <Users/> }.into_any(),
-            }}
         </div>
     }
     .into_any()
+}
+
+fn tabs_has(t: &str) -> bool {
+    ["users", "security", "identity", "audit", "breakglass", "integrations", "rings", "backups"].contains(&t)
 }
 
 fn load_users(list: RwSignal<Option<Vec<AdminUserRow>>>) {
@@ -70,6 +83,9 @@ fn Users() -> impl IntoView {
     let list = RwSignal::new(None::<Vec<AdminUserRow>>);
     load_users(list);
     let q = RwSignal::new(String::new());
+    let sort = RwSignal::new("name".to_string());
+    let picked = RwSignal::new(Vec::<String>::new());
+    let ask = RwSignal::new(None::<crate::confirm::Ask>);
     let inviting = RwSignal::new(false);
     let email = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
@@ -95,20 +111,75 @@ fn Users() -> impl IntoView {
         });
     };
     let me = ctx().me().id;
+    let me2 = StoredValue::new(me.clone());
+    let shown = Memo::new(move |_| {
+        let f = q.get().to_lowercase();
+        let mut v: Vec<AdminUserRow> = list
+            .get()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| f.is_empty() || u.user.name.to_lowercase().contains(&f) || u.user.email.to_lowercase().contains(&f) || u.user.role == f)
+            .collect();
+        match sort.get().as_str() {
+            "active" => v.sort_by_key(|u| std::cmp::Reverse(u.last_seen.unwrap_or(0))),
+            "inactive" => v.sort_by_key(|u| u.last_seen.unwrap_or(0)),
+            "role" => v.sort_by(|a, b| (role_rank(&a.user.role), a.user.name.to_lowercase()).cmp(&(role_rank(&b.user.role), b.user.name.to_lowercase()))),
+            _ => v.sort_by_key(|u| u.user.name.to_lowercase()),
+        }
+        v
+    });
+    // apply one change to everyone ticked (never to yourself)
+    let bulk = move |body: Value| {
+        let ids: Vec<String> = picked.get_untracked().into_iter().filter(|i| *i != me2.get_value()).collect();
+        let n = ids.len();
+        spawn(async move {
+            for id in ids {
+                let _: User = api::put(&format!("/api/admin/users/{id}"), &body).await?;
+            }
+            picked.set(vec![]);
+            load_users(list);
+            if let Ok(u) = api::get::<Vec<User>>("/api/users").await {
+                ctx().users.set(u);
+            }
+            ctx().ok(format!("Updated {n} {}", if n == 1 { "person" } else { "people" }));
+            Ok(())
+        });
+    };
+    let deactivate = move |id: String, name: String, email: String| {
+        ask.set(Some(crate::confirm::Ask {
+            title: format!("Deactivate {name}?"),
+            body: format!("{name} is signed out everywhere and can't sign in until reactivated. Their pages and comments stay."),
+            phrase: email,
+            action: "Deactivate".into(),
+            run: Callback::new(move |_| update_user(id.clone(), json!({ "disabled": true }), list)),
+        }));
+    };
+    let all_ticked = move || {
+        let s = shown.get();
+        !s.is_empty() && s.iter().all(|u| picked.with(|p| p.contains(&u.user.id)))
+    };
     view! {
-        <div class="row gap">
-            <div class="search-mini grow"><Icon name="search" size=14/><input placeholder="Search people…" prop:value=move || q.get() on:input=move |ev| q.set(event_target_value(&ev))/></div>
+        <div class="row gap wrap">
+            <div class="search-mini grow"><Icon name="search" size=14/><input placeholder="Search people by name, email or role…" aria-label="Search people" prop:value=move || q.get() on:input=move |ev| q.set(event_target_value(&ev))/></div>
+            <select class="input sm" aria-label="Sort people" on:change=move |ev| sort.set(event_target_value(&ev))>
+                <option value="name">"Sort: name"</option>
+                <option value="role">"Sort: role"</option>
+                <option value="active">"Sort: recently active"</option>
+                <option value="inactive">"Sort: least active"</option>
+            </select>
             <button class="btn primary sm" on:click=move |_| inviting.set(true)><Icon name="plus" size=14/>"Add person"</button>
         </div>
-        {move || temp.get().map(|(e, p)| view! {
-            <div class="callout success"><span>"✅"</span><div>"Temporary password for "<b>{e}</b>": "<code>{p}</code>" Share it privately; they can change it in Settings."</div><button class="icon-btn" aria-label="Dismiss" on:click=move |_| temp.set(None)><Icon name="x" size=14/></button></div>
-        })}
+        {move || temp.get().map(|(e, p)| { let p2 = p.clone(); view! {
+            <div class="callout success"><span>"✅"</span><div>"Temporary password for "<b>{e}</b>": "<code>{p}</code>" Share it privately; they can change it in Settings."</div>
+                <button class="btn xs" on:click=move |_| { copy_text(&p2); ctx().ok("Password copied"); }>"Copy"</button>
+                <button class="icon-btn" aria-label="Dismiss" on:click=move |_| temp.set(None)><Icon name="x" size=14/></button></div>
+        } })}
         <Show when=move || inviting.get()>
             <div class="card row gap wrap">
-                <input class="input" placeholder="Name" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
-                <input class="input grow" placeholder="email@company.com" prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev))/>
-                <input class="input" type="password" autocomplete="new-password" placeholder="Password (blank = generate)" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
-                <select class="input" on:change=move |ev| role.set(event_target_value(&ev))>
+                <input class="input" placeholder="Name" aria-label="Name" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))/>
+                <input class="input grow" placeholder="email@company.com" aria-label="Email" prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev))/>
+                <input class="input" type="password" autocomplete="new-password" aria-label="Password" placeholder="Password (blank = generate)" prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev))/>
+                <select class="input" aria-label="Role" on:change=move |ev| role.set(event_target_value(&ev))>
                     <option value="member">"Member"</option>
                     <option value="guest">"Guest (only spaces they're added to)"</option>
                     <option value="admin">"Admin"</option>
@@ -117,26 +188,66 @@ fn Users() -> impl IntoView {
                 <button class="btn ghost" on:click=move |_| inviting.set(false)>"Cancel"</button>
             </div>
         </Show>
+        <Show when=move || !picked.get().is_empty()>
+            <div class="selection-bar" role="toolbar" aria-label="Change the selected people">
+                <b>{move || format!("{} selected", picked.get().len())}</b>
+                <select class="input sm" aria-label="Set role" on:change=move |ev| { let v = event_target_value(&ev); if !v.is_empty() { bulk(json!({ "role": v })); } }>
+                    <option value="">"Set role…"</option>
+                    <option value="admin">"Admin"</option>
+                    <option value="member">"Member"</option>
+                    <option value="guest">"Guest"</option>
+                </select>
+                <select class="input sm" aria-label="Set release ring" on:change=move |ev| { let v = event_target_value(&ev); if !v.is_empty() { bulk(json!({ "ring": v })); } }>
+                    <option value="">"Set release ring…"</option>
+                    {["stable", "preview", "canary"].into_iter().map(|r| view! { <option value=r>{r}</option> }).collect_view()}
+                </select>
+                <button class="btn xs ghost danger" on:click=move |_| {
+                    let n = picked.get_untracked().len();
+                    ask.set(Some(crate::confirm::Ask {
+                        title: format!("Deactivate {n} {}?", if n == 1 { "person" } else { "people" }),
+                        body: "They're signed out everywhere and can't sign in until reactivated. Their pages and comments stay.".into(),
+                        phrase: "deactivate".into(),
+                        action: "Deactivate".into(),
+                        run: Callback::new(move |_| bulk(json!({ "disabled": true }))),
+                    }));
+                }>"Deactivate"</button>
+                <div class="grow"></div>
+                <button class="btn xs ghost" on:click=move |_| picked.set(vec![])>"Clear"</button>
+            </div>
+        </Show>
         <table class="data-table">
-            <thead><tr><th>"Person"</th><th>"Role"</th><th>"Release ring"</th><th>"Last active"</th><th>"Source"</th><th><span class="sr-only">"Actions"</span></th></tr></thead>
+            <thead><tr>
+                <th class="check-col"><input type="checkbox" aria-label="Select everyone shown" prop:checked=all_ticked on:change=move |_| {
+                    if all_ticked() { picked.set(vec![]); } else { picked.set(shown.get_untracked().into_iter().map(|u| u.user.id).filter(|i| *i != ctx().me().id).collect()); }
+                }/></th>
+                <th>"Person"</th><th>"Role"</th><th>"Release ring"</th><th>"Last active"</th><th>"Source"</th><th><span class="sr-only">"Actions"</span></th>
+            </tr></thead>
             <tbody>
                 {move || {
-                    let f = q.get().to_lowercase();
-                    list.get().unwrap_or_default().into_iter().filter(|u| f.is_empty() || u.user.name.to_lowercase().contains(&f) || u.user.email.to_lowercase().contains(&f)).map(|u| {
+                    let rows = shown.get();
+                    if rows.is_empty() && list.get().is_some() {
+                        return view! { <tr><td colspan="7" class="muted center">"No one matches that search."</td></tr> }.into_any();
+                    }
+                    rows.into_iter().map(|u| {
                         let id = u.user.id.clone();
-                        let (id2, id3) = (id.clone(), id.clone());
+                        let (id2, id3, id4) = (id.clone(), id.clone(), id.clone());
                         let is_me = u.user.id == me;
                         let disabled = u.user.disabled;
+                        let (nm, em) = (u.user.name.clone(), u.user.email.clone());
                         view! {
-                            <tr class:muted=disabled>
+                            <tr class:muted=disabled class:ticked={ let id = id4.clone(); move || picked.with(|p| p.contains(&id)) }>
+                                <td class="check-col">{(!is_me).then(|| { let id = id4.clone(); let id2 = id4.clone(); view! {
+                                    <input type="checkbox" aria-label=format!("Select {}", u.user.name) prop:checked=move || picked.with(|p| p.contains(&id))
+                                        on:change=move |_| picked.update(|p| if let Some(i) = p.iter().position(|x| *x == id2) { p.remove(i); } else { p.push(id2.clone()); })/>
+                                } })}</td>
                                 <td><div class="row gap"><Avatar name=u.user.name.clone() color=u.user.color.clone() size=28/><div><div>{u.user.name.clone()}{is_me.then(|| " (you)")}</div><div class="muted xs">{u.user.email.clone()}</div></div></div></td>
                                 <td>
-                                    <select class="input sm" disabled=is_me on:change=move |ev| update_user(id.clone(), json!({ "role": event_target_value(&ev) }), list)>
+                                    <select class="input sm" aria-label="Role" disabled=is_me on:change=move |ev| update_user(id.clone(), json!({ "role": event_target_value(&ev) }), list)>
                                         {["admin", "member", "guest"].into_iter().map(|r| view! { <option value=r selected=u.user.role == r>{r}</option> }).collect_view()}
                                     </select>
                                 </td>
                                 <td>
-                                    <select class="input sm" on:change=move |ev| update_user(id2.clone(), json!({ "ring": event_target_value(&ev) }), list)>
+                                    <select class="input sm" aria-label="Release ring" on:change=move |ev| update_user(id2.clone(), json!({ "ring": event_target_value(&ev) }), list)>
                                         {["stable", "preview", "canary"].into_iter().map(|r| view! { <option value=r selected=u.user.ring == r>{r}</option> }).collect_view()}
                                     </select>
                                 </td>
@@ -157,18 +268,27 @@ fn Users() -> impl IntoView {
                                             }>"Reset password"</button>
                                         }
                                     })}
-                                    {(!is_me).then(|| view! {
-                                        <button class=if disabled { "btn xs" } else { "btn xs ghost danger" } on:click=move |_| update_user(id3.clone(), json!({ "disabled": !disabled }), list)>
-                                            {if disabled { "Reactivate" } else { "Deactivate" }}
-                                        </button>
+                                    {(!is_me).then(|| if disabled {
+                                        view! { <button class="btn xs" on:click=move |_| update_user(id3.clone(), json!({ "disabled": false }), list)>"Reactivate"</button> }.into_any()
+                                    } else {
+                                        view! { <button class="btn xs ghost danger" on:click=move |_| deactivate(id3.clone(), nm.clone(), em.clone())>"Deactivate"</button> }.into_any()
                                     })}
                                 </td>
                             </tr>
                         }
-                    }).collect_view()
+                    }).collect_view().into_any()
                 }}
             </tbody>
         </table>
+        <crate::confirm::ConfirmHost ask=ask/>
+    }
+}
+
+fn role_rank(r: &str) -> u8 {
+    match r {
+        "admin" => 0,
+        "member" => 1,
+        _ => 2,
     }
 }
 
@@ -241,6 +361,7 @@ fn Security() -> impl IntoView {
                         <label class="toggle-row"><span class="grow">"Allow guest accounts"</span>
                             <label class="switch"><input type="checkbox" prop:checked=v.guest_access_enabled on:change=move |_| { let mut x = v6.clone(); x.guest_access_enabled = !x.guest_access_enabled; save.run(x); }/><span></span></label></label>
                     </div>
+                    <SampleContent/>
                     <div class="card">
                         <h3><Icon name="sparkles"/>" AI features"</h3>
                         <p class="muted sm">"Ask AI, page summaries, AI drafting and rewriting, AI summary columns in databases, and natural-language automation rules. When off, these are hidden for everyone and the server refuses AI requests."</p>
@@ -333,14 +454,26 @@ fn Identity() -> impl IntoView {
 
 #[component]
 fn Audit() -> impl IntoView {
+    let c = ctx();
     let q = RwSignal::new(String::new());
+    let actor = RwSignal::new(String::new());
+    let action = RwSignal::new(String::new());
+    let days = RwSignal::new(String::new());
+    let actions = RwSignal::new(Vec::<String>::new());
     let entries = RwSignal::new(None::<Vec<AuditEntry>>);
     let verify = RwSignal::new(None::<AuditVerify>);
+    leptos::task::spawn_local(async move {
+        if let Ok(a) = api::get::<Vec<String>>("/api/admin/audit/actions").await {
+            actions.set(a);
+        }
+    });
     Effect::new(move |_| {
-        let q = q.get();
+        let url = format!("/api/admin/audit?q={}&actor={}&action={}&days={}&limit=500", api::enc(&q.get()), api::enc(&actor.get()), api::enc(&action.get()), days.get());
         leptos::task::spawn_local(async move {
-            match api::get::<Vec<AuditEntry>>(&format!("/api/admin/audit?q={}&limit=300", api::enc(&q))).await {
-                Ok(e) => entries.set(Some(e)),
+            match api::get::<Vec<AuditEntry>>(&url).await {
+                Ok(e) => {
+                    let _ = entries.try_set(Some(e));
+                }
                 Err(e) => ctx().err(e),
             }
         });
@@ -360,9 +493,42 @@ fn Audit() -> impl IntoView {
         }
         crate::page::download("codex-audit-log.csv", &csv, "text/csv");
     };
+    // group actions by their area ("page.delete" → "page") for a shorter menu
+    let areas = Memo::new(move |_| {
+        let mut a: Vec<String> = actions.get().iter().map(|x| x.split('.').next().unwrap_or("").to_string()).collect();
+        a.dedup();
+        a
+    });
+    let filtered = move || !actor.get().is_empty() || !action.get().is_empty() || !days.get().is_empty() || !q.get().is_empty();
     view! {
-        <div class="row gap">
-            <div class="search-mini grow"><Icon name="search" size=14/><input placeholder="Filter by action, person, target…" on:change=move |ev| q.set(event_target_value(&ev))/></div>
+        <div class="row gap wrap">
+            <div class="search-mini grow"><Icon name="search" size=14/><input placeholder="Search action, person, target…" aria-label="Search the audit log" prop:value=move || q.get() on:change=move |ev| q.set(event_target_value(&ev))/></div>
+            <select class="input sm" aria-label="Who" prop:value=move || actor.get() on:change=move |ev| actor.set(event_target_value(&ev))>
+                <option value="">"Anyone"</option>
+                {move || c.users.get().into_iter().map(|u| view! { <option value=u.id.clone()>{u.name.clone()}</option> }).collect_view()}
+            </select>
+            <select class="input sm" aria-label="Action" prop:value=move || action.get() on:change=move |ev| action.set(event_target_value(&ev))>
+                <option value="">"Any action"</option>
+                {move || areas.get().into_iter().map(|a| {
+                    let inner: Vec<String> = actions.get().into_iter().filter(|x| x.split('.').next() == Some(a.as_str())).collect();
+                    view! {
+                        <optgroup label=a.clone()>
+                            <option value=format!("{a}.")>{format!("All {a} actions")}</option>
+                            {inner.into_iter().map(|x| view! { <option value=x.clone()>{x.clone()}</option> }).collect_view()}
+                        </optgroup>
+                    }
+                }).collect_view()}
+            </select>
+            <select class="input sm" aria-label="When" prop:value=move || days.get() on:change=move |ev| days.set(event_target_value(&ev))>
+                <option value="">"Any time"</option>
+                <option value="1">"Past day"</option>
+                <option value="7">"Past week"</option>
+                <option value="30">"Past month"</option>
+                <option value="90">"Past 90 days"</option>
+            </select>
+            <Show when=filtered>
+                <button class="btn xs ghost" on:click=move |_| { q.set(String::new()); actor.set(String::new()); action.set(String::new()); days.set(String::new()); }>"Clear filters"</button>
+            </Show>
             <button class="btn sm" on:click=run_verify><Icon name="shield" size=14/>"Verify integrity"</button>
             <button class="btn sm ghost" on:click=export>"Export CSV"</button>
         </div>
@@ -371,21 +537,25 @@ fn Audit() -> impl IntoView {
         } else {
             view! { <div class="callout danger"><span>"🚨"</span><div>{format!("Tampering detected: the chain breaks at entry #{}. Records from that point cannot be trusted.", v.first_bad.unwrap_or(0))}</div></div> }.into_any()
         })}
-        <p class="muted xs">"Each entry stores SHA-256(previous hash + entry), forming an append-only chain: editing or deleting any record breaks verification for everything after it."</p>
+        <p class="muted xs">{move || format!("{} entries shown. ", entries.get().map(|e| e.len()).unwrap_or(0))}"Each entry stores SHA-256(previous hash + entry), forming an append-only chain: editing or deleting any record breaks verification for everything after it."</p>
         <table class="data-table">
             <thead><tr><th>"When"</th><th>"Who"</th><th>"Action"</th><th>"Target"</th><th>"Detail"</th><th>"IP"</th><th>"Hash"</th></tr></thead>
             <tbody>
-                {move || entries.get().unwrap_or_default().into_iter().map(|e| view! {
-                    <tr class:alert=e.action.starts_with("breakglass")>
-                        <td class="nowrap xs" title=fmt_date(e.at)>{ago(e.at)}</td>
-                        <td>{e.actor.clone()}</td>
-                        <td><code>{e.action.clone()}</code></td>
-                        <td class="xs truncate">{e.target.clone()}</td>
-                        <td class="xs">{e.detail.clone()}</td>
-                        <td class="xs muted">{e.ip.clone()}</td>
-                        <td class="xs muted mono" title=e.hash.clone()>{e.hash.chars().take(10).collect::<String>()}</td>
-                    </tr>
-                }).collect_view()}
+                {move || match entries.get() {
+                    None => view! { <tr><td colspan="7"><div class="skeleton-rows"><div></div><div></div><div></div></div></td></tr> }.into_any(),
+                    Some(e) if e.is_empty() => view! { <tr><td colspan="7" class="muted center">"Nothing in the log matches these filters."</td></tr> }.into_any(),
+                    Some(e) => e.into_iter().map(|e| view! {
+                        <tr class:alert=e.action.starts_with("breakglass")>
+                            <td class="nowrap xs" title=fmt_date(e.at)>{ago(e.at)}</td>
+                            <td>{e.actor.clone()}</td>
+                            <td><code>{e.action.clone()}</code></td>
+                            <td class="xs truncate">{e.target.clone()}</td>
+                            <td class="xs">{e.detail.clone()}</td>
+                            <td class="xs muted">{e.ip.clone()}</td>
+                            <td class="xs muted mono" title=e.hash.clone()>{e.hash.chars().take(10).collect::<String>()}</td>
+                        </tr>
+                    }).collect_view().into_any(),
+                }}
             </tbody>
         </table>
     }
@@ -403,7 +573,7 @@ fn BreakGlassLog() -> impl IntoView {
             <thead><tr><th>"When"</th><th>"Admin"</th><th>"Page"</th><th>"Justification"</th><th>"Expires"</th></tr></thead>
             <tbody>
                 {move || match list.get() {
-                    None => view! { <tr><td colspan="5"><div class="skeleton"></div></td></tr> }.into_any(),
+                    None => view! { <tr><td colspan="5"><Skeleton kind="table" rows=3/></td></tr> }.into_any(),
                     Some(l) if l.is_empty() => view! { <tr><td colspan="5" class="muted">"No break-glass access has been used."</td></tr> }.into_any(),
                     Some(l) => l.into_iter().map(|e| {
                         let active = e.expires_at > now_ms();
@@ -583,7 +753,7 @@ fn Backups() -> impl IntoView {
             <thead><tr><th>"Snapshot"</th><th>"Taken"</th><th>"Size"</th><th></th></tr></thead>
             <tbody>
                 {move || match status.get() {
-                    None => view! { <tr><td colspan="4"><div class="skeleton"></div></td></tr> }.into_any(),
+                    None => view! { <tr><td colspan="4"><Skeleton kind="table" rows=3/></td></tr> }.into_any(),
                     Some(s) if s.files.is_empty() => view! { <tr><td colspan="4" class="muted">"No snapshots yet. The first scheduled one is taken a minute after the server starts, or use Back up now."</td></tr> }.into_any(),
                     Some(s) => s.files.into_iter().map(|b| {
                         let href = admin_download_url(&format!("/api/admin/backups/{}", b.name));
@@ -636,6 +806,48 @@ fn AiFeedbackSummary() -> impl IntoView {
                     }}
                 </div>
             }
+        })
+    }
+}
+
+/// The demo pages made on first launch, and a way to remove them.
+#[component]
+pub fn SampleContent() -> impl IntoView {
+    let info = RwSignal::new(None::<(i64, i64)>);
+    let ask = RwSignal::new(None::<crate::confirm::Ask>);
+    leptos::task::spawn_local(async move {
+        if let Ok(v) = api::get::<Value>("/api/admin/sample-content").await {
+            let _ = info.try_set(Some((v["pages"].as_i64().unwrap_or(0), v["spaces"].as_i64().unwrap_or(0))));
+        }
+    });
+    let remove = move |_| {
+        let (pages, _) = info.get_untracked().unwrap_or_default();
+        ask.set(Some(crate::confirm::Ask {
+            title: "Remove the sample content?".into(),
+            body: format!("Deletes the {pages} example pages Codex created on first launch, and their sample spaces once they're empty. Pages people wrote stay: any inside an example page move to the top of their space. This can't be undone."),
+            phrase: "remove".into(),
+            action: "Remove sample content".into(),
+            run: Callback::new(move |_| {
+                spawn(async move {
+                    let r: Value = api::del("/api/admin/sample-content").await?;
+                    info.set(Some((0, 0)));
+                    let c = ctx();
+                    c.tree_rev.update(|v| *v += 1);
+                    c.refresh_spaces();
+                    c.ok(format!("Removed {} sample pages", r["pages"].as_i64().unwrap_or(0)));
+                    Ok(())
+                });
+            }),
+        }));
+    };
+    move || {
+        info.get().filter(|(p, _)| *p > 0).map(|(pages, spaces)| view! {
+            <div class="card sample-card">
+                <h3><Icon name="file"/>" Sample content"</h3>
+                <p class="muted sm">{format!("Codex added {pages} example pages in {spaces} spaces to show what it can do. Remove them when you're ready to start fresh.")}</p>
+                <button class="btn sm ghost danger" on:click=remove>"Remove sample content…"</button>
+                <crate::confirm::ConfirmHost ask=ask/>
+            </div>
         })
     }
 }

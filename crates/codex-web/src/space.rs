@@ -234,17 +234,25 @@ fn SpaceSettings(space: RwSignal<Option<Space>>, is_admin: Signal<bool>) -> impl
             Ok(())
         });
     };
+    let ask = RwSignal::new(None::<crate::confirm::Ask>);
     let archive = move |_| {
         let Some(s) = space.get_untracked() else { return };
-        if !confirm(&format!("Archive the {} space? It will disappear for everyone.", s.name)) {
-            return;
-        }
-        spawn(async move {
-            let _: serde_json::Value = api::del(&format!("/api/spaces/{}", s.id)).await?;
-            c.refresh_spaces();
-            navigate("/");
-            Ok(())
-        });
+        let name = s.name.clone();
+        ask.set(Some(crate::confirm::Ask {
+            title: format!("Archive the {name} space?"),
+            body: format!("{name} and every page in it disappear for everyone, including from search and AI answers."),
+            phrase: name,
+            action: "Archive space".into(),
+            run: Callback::new(move |_| {
+                let id = s.id.clone();
+                spawn(async move {
+                    let _: serde_json::Value = api::del(&format!("/api/spaces/{id}")).await?;
+                    c.refresh_spaces();
+                    navigate("/");
+                    Ok(())
+                });
+            }),
+        }));
     };
     view! {
         <div class="card form narrow">
@@ -267,6 +275,7 @@ fn SpaceSettings(space: RwSignal<Option<Space>>, is_admin: Signal<bool>) -> impl
             <Show when=move || is_admin.get() fallback=|| view! { <div class="muted">"Only space admins can change settings."</div> }>
                 <div class="row between">
                     <button class="btn danger ghost" on:click=archive><Icon name="archive"/>"Archive space"</button>
+                    <crate::confirm::ConfirmHost ask=ask/>
                     <button class="btn primary" on:click=save>"Save changes"</button>
                 </div>
             </Show>

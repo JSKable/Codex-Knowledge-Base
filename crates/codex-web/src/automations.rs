@@ -125,7 +125,7 @@ pub fn Automations() -> impl IntoView {
             {move || draft.get().map(|r| view! { <RuleEditor rule=r on_close=Callback::new(move |_| draft.set(None)) on_saved=Callback::new(move |_| { draft.set(None); rev.update(|x| *x += 1); })/> })}
             <div class="rules">
                 {move || match rules.get() {
-                    None => view! { <div class="skeleton"></div> }.into_any(),
+                    None => view! { <Skeleton kind="list" rows=3/> }.into_any(),
                     Some(r) if r.is_empty() => view! { <div class="empty">"No rules yet."</div> }.into_any(),
                     Some(r) => r.into_iter().map(|rule| {
                         let r2 = rule.clone();

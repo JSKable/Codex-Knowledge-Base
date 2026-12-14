@@ -46,7 +46,7 @@ pub fn PublicView(token: String, page: Option<String>) -> impl IntoView {
                 <span class="chip"><crate::icons::Icon name="eye" size=12/>" Read-only"</span>
             </header>
             {move || match data.get() {
-                None => view! { <div class="page-wrap"><div class="skeleton title"></div><div class="skeleton"></div></div> }.into_any(),
+                None => view! { <div class="page-wrap"><Skeleton kind="page"/></div> }.into_any(),
                 Some(Err(e)) => view! { <div class="page-wrap"><div class="empty big"><div class="empty-icon">"🔗"</div><h2>"This link isn't available"</h2><p class="muted">{e}</p></div></div> }.into_any(),
                 Some(Ok(d)) => {
                     doc.page_id.set_value(d.meta.id.clone());

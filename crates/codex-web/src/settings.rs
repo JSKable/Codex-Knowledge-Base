@@ -122,6 +122,29 @@ pub fn Settings() -> impl IntoView {
                 </div>
                 <div class="muted xs">{move || format!("Connected to {} · Codex {} · AI: {}", origin(), c.info.get().version, c.info.get().ai_provider)}</div>
             </div>
+            {native.then(|| {
+                let checking = RwSignal::new(false);
+                let check = move |_| {
+                    checking.set(true);
+                    leptos::task::spawn_local(async move {
+                        let r = api::tauri_invoke("check_for_updates").await;
+                        checking.set(false);
+                        match r {
+                            Ok(msg) => ctx().ok(msg),
+                            Err(e) => ctx().err(e.as_string().unwrap_or_else(|| "Couldn't check for updates".into())),
+                        }
+                    });
+                };
+                view! {
+                    <div class="card">
+                        <h3>"App updates"</h3>
+                        <p class="muted sm">"Codex checks for a new version each time it starts and asks before installing it."</p>
+                        <button class="btn sm" disabled=move || checking.get() on:click=check>
+                            <Icon name="refresh" size=14/>{move || if checking.get() { "Checking…" } else { "Check for updates" }}
+                        </button>
+                    </div>
+                }
+            })}
         </div>
     }
 }

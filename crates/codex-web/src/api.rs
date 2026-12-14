@@ -186,12 +186,18 @@ pub async fn tauri_server_url() -> Option<String> {
 }
 
 async fn invoke_server_url() -> Result<String, JsValue> {
+    tauri_invoke("server_url").await
+}
+
+/// Call a command of the native shell (see crates/codex-desktop) and return its text reply.
+/// A command that fails rejects with its error message.
+pub async fn tauri_invoke(cmd: &str) -> Result<String, JsValue> {
     let w = web_sys::window().ok_or("no window")?;
     let internals = js_sys::Reflect::get(&w, &JsValue::from_str("__TAURI_INTERNALS__"))?;
     if internals.is_undefined() || internals.is_null() {
         return Err("__TAURI_INTERNALS__ missing".into());
     }
     let invoke = js_sys::Reflect::get(&internals, &JsValue::from_str("invoke"))?.dyn_into::<js_sys::Function>()?;
-    let promise = invoke.call1(&internals, &JsValue::from_str("server_url"))?.dyn_into::<js_sys::Promise>()?;
+    let promise = invoke.call1(&internals, &JsValue::from_str(cmd))?.dyn_into::<js_sys::Promise>()?;
     Ok(wasm_bindgen_futures::JsFuture::from(promise).await?.as_string().unwrap_or_default())
 }

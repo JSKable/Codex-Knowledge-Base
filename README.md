@@ -150,7 +150,22 @@ On Linux, install `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev` first.
 
 The **Release** GitHub Actions workflow builds all of these: macOS (Apple Silicon and Intel), Windows, Linux, an Android APK/AAB, an iOS simulator build, and the server container. Publishing a release on GitHub (for example `v0.3.0`) runs it and attaches every build to that release. You can also run it manually: give the tag of an existing release to attach builds to it, or leave the tag empty to only build (the files then appear on the run page).
 
-Signing is not configured. Store releases (App Store, Play Store, notarized macOS, signed Windows) need your own certificates, added as repository secrets.
+Signing is not configured for macOS, Windows or the app stores. Store releases (App Store, Play Store, notarized macOS, signed Windows) need your own certificates, added as repository secrets.
+
+#### Automatic updates (desktop)
+
+The desktop apps check for a new version when they start (Settings → **Check for updates** does it on demand). They ask before installing, verify the download's signature, then install and restart. This covers macOS, Windows and the Linux AppImage; `.deb`/`.rpm` installs and phones update the usual way.
+
+It needs a signing key pair, set up once:
+1. On your own machine: `cargo tauri signer generate -w ~/.tauri/codex.key`. Choose a password, and keep the key file and password safe: without them you can't ship updates to existing installs.
+2. In the repository's **Settings → Secrets and variables → Actions**:
+   - secret `TAURI_SIGNING_PRIVATE_KEY`: the contents of `~/.tauri/codex.key`;
+   - secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: its password;
+   - variable `TAURI_UPDATER_PUBKEY`: the contents of `~/.tauri/codex.key.pub`.
+
+From the next release on, the Release workflow builds the public key into the apps, signs the update files and attaches `latest.json`, the update feed. Apps from earlier releases don't have the updater, so people install that release by hand once.
+
+Apps download updates from the newest GitHub release (`plugins.updater.endpoints` in `crates/codex-desktop/tauri.conf.json`). That only works without signing in while the repository is public. For a private repository, publish releases somewhere public, such as a separate public repository for releases, and point the endpoint there.
 
 ## Testing
 

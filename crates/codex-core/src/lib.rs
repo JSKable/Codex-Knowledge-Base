@@ -401,6 +401,10 @@ pub struct SearchHit {
     /// page | row | attachment | comment
     pub source: String,
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub updated_by_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -507,6 +511,15 @@ pub struct AiReq {
     pub page_id: Option<String>,
     #[serde(default)]
     pub text: String,
+    /// Earlier questions and answers in this conversation, oldest first (for follow-ups).
+    #[serde(default)]
+    pub history: Vec<AiTurn>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct AiTurn {
+    pub q: String,
+    pub a: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -514,6 +527,27 @@ pub struct AiSource {
     pub page_id: String,
     pub title: String,
     pub snippet: String,
+    /// The block on the page that best matches the question, for jumping straight to it.
+    #[serde(default)]
+    pub block: Option<String>,
+}
+
+/// One line of the streamed answer from `POST /api/ai/stream` (newline-delimited JSON).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum AiChunk {
+    Start { sources: Vec<AiSource>, provider: String },
+    Delta { text: String },
+    Done { resp: AiResp },
+    Error { message: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AiFeedback {
+    pub question: String,
+    pub answer: String,
+    pub provider: String,
+    pub helpful: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

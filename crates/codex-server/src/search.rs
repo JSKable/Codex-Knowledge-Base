@@ -2,7 +2,7 @@
 //! whiteboard text, comments and attachment names, blended with a semantic re-rank that uses
 //! feature-hashed word + character-trigram embeddings (works offline, no model download).
 
-use crate::{common::*, S};
+use crate::{common::*, db, S};
 use axum::{
     extract::{Query, State},
     Json,
@@ -240,7 +240,26 @@ pub fn snippet_for(body: &str, q: &str) -> String {
 }
 
 /// Core search used by the API and the AI retriever.
+/// Extra filters for the search page: who wrote or last edited it, and how recently.
+#[derive(Default, Clone)]
+pub struct More<'a> {
+    pub author: Option<&'a str>,
+    /// only pages changed at or after this time (ms)
+    pub since: Option<i64>,
+}
+
+impl More<'_> {
+    fn keeps(&self, m: &PageMeta) -> bool {
+        self.author.is_none_or(|a| m.created_by == a || m.updated_by == a) && self.since.is_none_or(|t| m.updated_at >= t)
+    }
+}
+
 pub fn run_search(conn: &Connection, user: &User, q: &str, space: Option<&str>, label: Option<&str>, kind: Option<&str>, limit: usize) -> Vec<SearchHit> {
+    run_search_more(conn, user, q, space, label, kind, &More::default(), limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_search_more(conn: &Connection, user: &User, q: &str, space: Option<&str>, label: Option<&str>, kind: Option<&str>, more: &More, limit: usize) -> Vec<SearchHit> {
     let mut scores: HashMap<String, (f64, String, String)> = HashMap::new(); // page -> (score, source, snippet)
     let fq = fts_query(q);
     if !fq.is_empty() {
@@ -280,7 +299,7 @@ pub fn run_search(conn: &Connection, user: &User, q: &str, space: Option<&str>, 
         if space.is_some_and(|s| s != meta.space_id) || kind.is_some_and(|k| k != meta.kind) {
             continue;
         }
-        if label.is_some_and(|l| !meta.labels.iter().any(|x| x == l)) {
+        if label.is_some_and(|l| !meta.labels.iter().any(|x| x == l)) || !more.keeps(&meta) {
             continue;
         }
         if !page_access(conn, user, &pid).map(|a| a.view).unwrap_or(false) {
@@ -301,6 +320,8 @@ pub fn run_search(conn: &Connection, user: &User, q: &str, space: Option<&str>, 
             score: score + title_boost,
             source,
             labels: meta.labels,
+            updated_by_name: user_name(conn, &meta.updated_by),
+            updated_at: meta.updated_at,
         });
     }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -314,22 +335,49 @@ pub struct SearchQ {
     space: Option<String>,
     label: Option<String>,
     kind: Option<String>,
+    /// user id: pages they created or last edited
+    author: Option<String>,
+    /// only pages changed in the last N days (empty: any time)
+    days: Option<String>,
 }
 
 pub async fn search(State(st): State<S>, a: Auth, Query(q): Query<SearchQ>) -> R<Vec<SearchHit>> {
     let conn = st.db();
-    let label = q.label.filter(|l| !l.is_empty());
+    let some = |v: &Option<String>| v.as_deref().filter(|s| !s.is_empty()).map(String::from);
+    let (label, author, space, kind) = (some(&q.label), some(&q.author), some(&q.space), some(&q.kind));
+    let more = More { author: author.as_deref(), since: q.days.as_deref().and_then(|d| d.parse::<i64>().ok()).filter(|d| *d > 0).map(|d| db::now() - d * 86_400_000) };
     let hits = if q.q.trim().is_empty() {
-        // label-only browse
-        match &label {
-            Some(l) => query_pages(&conn, &a.user, "archived=0 AND id IN (SELECT page_id FROM labels WHERE label=?1) ORDER BY updated_at DESC", &[l])
-                .into_iter()
-                .map(|p| SearchHit { page_id: p.id, title: p.title, kind: p.kind, space_name: String::new(), snippet: String::new(), score: 1.0, source: "label".into(), labels: p.labels })
-                .collect(),
-            None => vec![],
+        // browse by filters alone: newest first
+        if label.is_none() && author.is_none() {
+            return Ok(Json(vec![]));
         }
+        let pages = match &label {
+            Some(l) => query_pages(&conn, &a.user, "archived=0 AND id IN (SELECT page_id FROM labels WHERE label=?1) ORDER BY updated_at DESC", &[l]),
+            None => query_pages(&conn, &a.user, "archived=0 AND (created_by=?1 OR updated_by=?1) ORDER BY updated_at DESC LIMIT 200", &[&author.as_deref().unwrap_or_default()]),
+        };
+        pages
+            .into_iter()
+            .filter(|p| more.keeps(p) && space.as_ref().is_none_or(|s| *s == p.space_id) && kind.as_ref().is_none_or(|k| *k == p.kind))
+            .take(40)
+            .map(|p| {
+                let space_name: String = conn.query_row("SELECT name FROM spaces WHERE id=?1", [&p.space_id], |r| r.get(0)).optional().ok().flatten().unwrap_or_default();
+                let (_, _, body) = page_text(&conn, &p.id);
+                SearchHit {
+                    snippet: body.chars().take(160).collect::<String>().trim().to_string(),
+                    updated_by_name: user_name(&conn, &p.updated_by),
+                    updated_at: p.updated_at,
+                    page_id: p.id,
+                    title: p.title,
+                    kind: p.kind,
+                    space_name,
+                    score: 1.0,
+                    source: if label.is_some() { "label".into() } else { "page".into() },
+                    labels: p.labels,
+                }
+            })
+            .collect()
     } else {
-        run_search(&conn, &a.user, &q.q, q.space.as_deref().filter(|s| !s.is_empty()), label.as_deref(), q.kind.as_deref().filter(|s| !s.is_empty()), 40)
+        run_search_more(&conn, &a.user, &q.q, space.as_deref(), label.as_deref(), kind.as_deref(), &more, 40)
     };
     Ok(Json(hits))
 }

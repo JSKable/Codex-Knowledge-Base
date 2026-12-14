@@ -237,6 +237,9 @@ pub fn router(state: S) -> Router {
         .route("/api/integrations/{id}", delete(hm::delete_integration))
         // AI
         .route("/api/ai", post(api_ai::run))
+        .route("/api/ai/stream", post(api_ai::stream))
+        .route("/api/ai/feedback", post(api_ai::feedback))
+        .route("/api/admin/ai-feedback", get(api_ai::feedback_summary))
         .route("/api/glossary", get(api_ai::glossary).post(api_ai::add_term))
         .route("/api/glossary/{id}", delete(api_ai::delete_term))
         // automation
@@ -276,7 +279,11 @@ pub fn router(state: S) -> Router {
                 .allow_methods(Any)
                 .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
         )
-        .layer(tower_http::compression::CompressionLayer::new())
+        // streamed AI answers must not be compressed: gzip buffers them (and cut them short)
+        .layer(tower_http::compression::CompressionLayer::new().compress_when({
+            use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+            DefaultPredicate::new().and(NotForContentType::const_new("application/x-ndjson"))
+        }))
         .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
         // A bug that panics inside a handler answers that one request with a 500 and a log
         // line, instead of dropping the connection with no response.

@@ -63,7 +63,8 @@ at a hosted team server instead.
 - **Drafting** a new page, plus **summaries** of pages and database rows.
 - **Improve writing**, a **glossary** with AI-suggested definitions, **text → chart** and **text → flow diagram**.
 - **Plain-language automation rules**, e.g. "when a page is labeled incident, notify the owner".
-- **Providers:** with `ANTHROPIC_API_KEY` set, AI features use Claude. Without a key, a built-in local engine (extractive retrieval, summarization and heuristics) keeps every AI feature working offline, with lower quality.
+- **Providers:** with `ANTHROPIC_API_KEY` set, AI features use Claude. Without a key, a built-in local engine (extractive retrieval, summarization and heuristics) keeps every AI feature working offline, with lower quality. Each answer shows which one wrote it.
+- **Answers:** Ask AI answers stream in as they are written (`POST /api/ai/stream`, newline-delimited JSON), keep the conversation for follow-up questions, suggest what to ask next, and cite sources that link to the exact passage. People can rate answers; admins see the totals under Admin → Settings → AI features.
 
 ### Automation
 - Event triggers: page created, updated or published; label added; comment added; database row changed. Scheduled sweeps cover all pages.

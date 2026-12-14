@@ -103,6 +103,38 @@ async fn handle<T: DeserializeOwned>(res: Result<Response, gloo_net::Error>) -> 
     })
 }
 
+/// POST and read the reply as newline-delimited JSON, calling `on_item` for each line as it
+/// arrives (used for streamed AI answers).
+pub async fn post_stream<B: Serialize, T: DeserializeOwned>(path: &str, body: &B, mut on_item: impl FnMut(T)) -> Result<(), String> {
+    let req = auth(Request::post(&url(path))).json(body).map_err(|e| e.to_string())?;
+    let res = req.send().await.map_err(|e| format!("Network error: {e}"))?;
+    if !res.ok() {
+        // same error handling as ordinary requests
+        return handle::<serde_json::Value>(Ok(res)).await.map(|_| ());
+    }
+    let stream = res.body().ok_or("Empty response")?;
+    let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().dyn_into().map_err(|_| "Can't read the response".to_string())?;
+    let mut buf: Vec<u8> = vec![];
+    loop {
+        let chunk = wasm_bindgen_futures::JsFuture::from(reader.read()).await.map_err(|_| "The connection dropped".to_string())?;
+        let done = js_sys::Reflect::get(&chunk, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(true);
+        if let Ok(v) = js_sys::Reflect::get(&chunk, &JsValue::from_str("value")) {
+            if let Some(a) = v.dyn_ref::<js_sys::Uint8Array>() {
+                buf.extend(a.to_vec());
+            }
+        }
+        while let Some(i) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=i).collect();
+            if let Ok(item) = serde_json::from_slice::<T>(&line) {
+                on_item(item);
+            }
+        }
+        if done {
+            return Ok(());
+        }
+    }
+}
+
 /// Message for a reply that is a web page rather than API JSON: the base URL points at
 /// something that is not a Codex server (or, in the app, at the bundled files).
 fn not_api_error() -> String {

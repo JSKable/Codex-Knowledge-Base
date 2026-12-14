@@ -187,7 +187,11 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
            message TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending');
          CREATE TABLE IF NOT EXISTS user_prefs (
            user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-           digest TEXT NOT NULL DEFAULT 'off', email_mentions INTEGER NOT NULL DEFAULT 0, last_digest_at INTEGER NOT NULL DEFAULT 0);",
+           digest TEXT NOT NULL DEFAULT 'off', email_mentions INTEGER NOT NULL DEFAULT 0, last_digest_at INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS ai_feedback (
+           id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           question TEXT NOT NULL, answer TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '',
+           helpful INTEGER NOT NULL, created_at INTEGER NOT NULL);",
     )?;
     let add_column = |table: &str, column: &str, def: &str| -> rusqlite::Result<()> {
         let exists: bool = conn

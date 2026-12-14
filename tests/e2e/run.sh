@@ -48,6 +48,9 @@ node tests/e2e/databases.js "$OUT"
 echo "== whiteboards"
 node tests/e2e/whiteboards.js "$OUT"
 
+echo "== search and AI"
+node tests/e2e/search_ai.js "$OUT"
+
 echo "== 200 people on one whiteboard"
 node tests/e2e/load.js "${LOAD_CLIENTS:-200}" "${LOAD_SECONDS:-15}"
 

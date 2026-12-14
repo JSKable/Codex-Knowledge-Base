@@ -64,6 +64,45 @@ pub async fn load_session(c: AppCtx) {
     }
 }
 
+thread_local! {
+    static SCROLLS: std::cell::RefCell<std::collections::HashMap<u32, i32>> = Default::default();
+    static NEXT_ENTRY: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+const ENTRY_KEY: &str = "codexEntry";
+
+fn history_index() -> Option<u32> {
+    let state = web_sys::window()?.history().ok()?.state().ok()?;
+    let v = js_sys::Reflect::get(&state, &ENTRY_KEY.into()).ok()?;
+    v.as_f64().map(|f| f as u32)
+}
+
+/// Tag the current history entry with a fresh index, keeping anything else in its state.
+fn new_history_index() -> u32 {
+    let i = NEXT_ENTRY.with(|n| {
+        let v = n.get();
+        n.set(v + 1);
+        v
+    }) + (js_sys::Date::now() as u32 % 1_000_000) * 1000;
+    if let Some(h) = web_sys::window().and_then(|w| w.history().ok()) {
+        let state = h.state().ok().filter(|s| s.is_object()).unwrap_or_else(|| js_sys::Object::new().into());
+        let copy = js_sys::Object::assign(&js_sys::Object::new(), &state.into());
+        let _ = js_sys::Reflect::set(&copy, &ENTRY_KEY.into(), &(i as f64).into());
+        let _ = h.replace_state(&copy, "");
+    }
+    i
+}
+
+/// Scroll the content area once the new page is tall enough (its data loads
+/// asynchronously); give up after about a second.
+fn restore_scroll(target: i32, attempt: u32) {
+    let Some(el) = document().query_selector(".content").ok().flatten() else { return };
+    el.set_scroll_top(target);
+    if target > 0 && el.scroll_top() < target - 4 && attempt < 20 {
+        set_timeout(move || restore_scroll(target, attempt + 1), std::time::Duration::from_millis(50));
+    }
+}
+
 #[component]
 fn App() -> impl IntoView {
     let c = AppCtx::new();
@@ -72,11 +111,22 @@ fn App() -> impl IntoView {
 
     // routing
     let route = c.route;
+    // Each history entry gets an index in its state; leaving a page remembers its scroll
+    // position under that index, and Back/Forward to it restores it. New pages start at
+    // the top.
+    let current_entry = StoredValue::new(history_index().unwrap_or_else(|| new_history_index()));
     let handle = window_event_listener(leptos::ev::hashchange, move |_| {
-        route.set(Route::parse(&current_hash()));
         if let Some(el) = document().query_selector(".content").ok().flatten() {
-            el.set_scroll_top(0);
+            SCROLLS.with(|m| m.borrow_mut().insert(current_entry.get_value(), el.scroll_top()));
         }
+        let (idx, revisit) = match history_index() {
+            Some(i) => (i, true),
+            None => (new_history_index(), false),
+        };
+        current_entry.set_value(idx);
+        route.set(Route::parse(&current_hash()));
+        let target = if revisit { SCROLLS.with(|m| m.borrow().get(&idx).copied()).unwrap_or(0) } else { 0 };
+        restore_scroll(target, 0);
     });
     on_cleanup(move || handle.remove());
 
@@ -97,6 +147,19 @@ fn App() -> impl IntoView {
         }
         if ev.key() == "Escape" {
             c.palette.set(false);
+        }
+        // Back/Forward in the desktop app, which has no browser buttons: ⌘[ ⌘] (Ctrl on
+        // Windows/Linux) and Alt+←/→. Browsers already handle these themselves.
+        if api::is_native_shell() && !typing_in_field(&ev) {
+            let mod_key = ev.meta_key() || ev.ctrl_key();
+            let back = (mod_key && ev.key() == "[") || (ev.alt_key() && ev.key() == "ArrowLeft");
+            let fwd = (mod_key && ev.key() == "]") || (ev.alt_key() && ev.key() == "ArrowRight");
+            if back || fwd {
+                ev.prevent_default();
+                if let Ok(h) = window().history() {
+                    let _ = if back { h.back() } else { h.forward() };
+                }
+            }
         }
     });
     on_cleanup(move || kb.remove());

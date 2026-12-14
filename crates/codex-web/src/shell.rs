@@ -17,9 +17,29 @@ pub fn Shell() -> impl IntoView {
     });
     // Android's Back button closes the drawer rather than leaving the page.
     Effect::new(move |_| crate::swipe::sync_history(c.sidebar_open.get()));
+    // Sidebar width: drag its edge (desktop), remembered per browser.
+    let sidebar_w = RwSignal::new(api::store_get("codex.sidebar.w").and_then(|w| w.parse::<i32>().ok()).unwrap_or(264).clamp(200, 440));
+    let resizing = RwSignal::new(false);
+    let start_resize = move |ev: leptos::ev::PointerEvent| {
+        ev.prevent_default();
+        resizing.set(true);
+        let x0 = ev.client_x();
+        let w0 = sidebar_w.get_untracked();
+        let mv = window_event_listener(leptos::ev::pointermove, move |e| sidebar_w.set((w0 + e.client_x() - x0).clamp(200, 440)));
+        let mv = StoredValue::new(Some(mv));
+        let up = StoredValue::new(None::<WindowListenerHandle>);
+        up.set_value(Some(window_event_listener(leptos::ev::pointerup, move |_| {
+            api::store_set("codex.sidebar.w", &sidebar_w.get_untracked().to_string());
+            resizing.set(false);
+            if let Some(h) = mv.try_update_value(|h| h.take()).flatten() { h.remove(); }
+            if let Some(h) = up.try_update_value(|h| h.take()).flatten() { h.remove(); }
+        })));
+    };
     view! {
-        <div class="app" class:sidebar-collapsed=move || !c.sidebar_open.get()>
+        <div class="app" class:sidebar-collapsed=move || !c.sidebar_open.get() class:resizing=move || resizing.get() style=move || format!("--sidebar-w:{}px", sidebar_w.get())>
             <Sidebar/>
+            <div class="sidebar-resize" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" title="Drag to resize · double-click to reset"
+                on:pointerdown=start_resize on:dblclick=move |_| { sidebar_w.set(264); api::store_del("codex.sidebar.w"); }></div>
             <div class="sidebar-scrim" on:click=move |_| c.sidebar_open.set(false)></div>
             <div class="main">
                 <Topbar/>
@@ -110,6 +130,21 @@ pub fn Sidebar() -> impl IntoView {
                     <NavItem href="#/admin" icon="shield" label="Admin" active=is(|r| matches!(r, Route::Admin(_)))/>
                 </Show>
             </nav>
+            <Show when=move || !c.favorites.get().is_empty()>
+                <div class="sidebar-section"><span>"Favorites"</span></div>
+                <div class="favorites">
+                    <For each=move || c.favorites.get() key=|p| (p.id.clone(), p.title.clone(), p.icon.clone()) children=move |p: PageMeta| {
+                        let id = p.id.clone();
+                        let active = move || matches!(c.route.get(), Route::Page { id: ref x, .. } if *x == id);
+                        view! {
+                            <a class="tree-row fav-row" class:active=active href=format!("#/page/{}", p.id) title=p.title.clone()>
+                                <span class="fav-icon">{page_icon(&p)}</span>
+                                <span class="truncate">{p.title.clone()}</span>
+                            </a>
+                        }
+                    }/>
+                </div>
+            </Show>
             <div class="sidebar-section">
                 <span>"Spaces"</span>
                 <Show when=move || c.user.get().map(|u| u.role != "guest").unwrap_or(false)>
@@ -170,7 +205,7 @@ fn SpaceTree(space: Space) -> impl IntoView {
                 <button class="twisty" on:click=toggle>
                     <span class="chev" class:open=move || open.get()><Icon name="chev-right" size=12/></span>
                 </button>
-                <a class="space-link" href=format!("#/space/{}", sid)>
+                <a class="space-link" href=format!("#/space/{}", sid) title=space.name.clone()>
                     <span class="space-icon">{space.icon.clone()}</span>
                     <span class="truncate">{space.name.clone()}</span>
                 </a>
@@ -275,7 +310,7 @@ fn TreeNode(page: PageMeta, index: std::sync::Arc<TreeIndex>, depth: usize, can_
                 <button class="twisty" on:click=move |_| { open.update(|o| *o = !*o); api::store_set(&key, if open.get_untracked() { "1" } else { "0" }); }>
                     {has_kids.then(|| view! { <span class="chev" class:open=move || open.get()><Icon name="chev-right" size=12/></span> })}
                 </button>
-                <a class="tree-link" draggable="false" href=format!("#/page/{}", id)>
+                <a class="tree-link" draggable="false" href=format!("#/page/{}", id) title=page.title.clone()>
                     <span class="page-icon">{page_icon(&page)}</span>
                     <span class="truncate">{page.title.clone()}</span>
                     {page.restricted.then(|| view! { <span class="lock" title="Restricted"><Icon name="lock" size=11/></span> })}

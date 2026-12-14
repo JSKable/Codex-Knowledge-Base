@@ -411,3 +411,21 @@ async fn notifications_can_be_marked_read_one_at_a_time() {
     let (_, list) = app.get("/api/notifications", Some(&alice)).await;
     assert_eq!(unread(&list), 0);
 }
+
+#[tokio::test]
+async fn favorites_are_your_starred_pages_you_can_still_see() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (alice, _) = app.user(&admin, "alice@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let a = app.page(&admin, &sp, None, "Alpha").await;
+    let b = app.page(&admin, &sp, None, "Beta").await;
+    for p in [&a, &b] {
+        app.post(&format!("/api/pages/{p}/star"), Some(&alice), json!({})).await;
+    }
+    let ids = |v: Value| v.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(app.get("/api/favorites", Some(&alice)).await.1), [a.clone(), b.clone()]);
+    // a favorite that becomes restricted drops out of her list
+    app.restrict(&admin, &b, &[(&admin_id, true)]).await;
+    assert_eq!(ids(app.get("/api/favorites", Some(&alice)).await.1), [a]);
+}

@@ -132,6 +132,12 @@ pub async fn notifications(State(st): State<S>, a: Auth) -> R<Vec<Notification>>
     Ok(Json(rows))
 }
 
+/// The pages you starred, for the sidebar's Favorites.
+pub async fn favorites(State(st): State<S>, a: Auth) -> R<Vec<PageMeta>> {
+    let conn = st.db();
+    Ok(Json(query_pages(&conn, &a.user, "archived=0 AND id IN (SELECT page_id FROM stars WHERE user_id=?1) ORDER BY title", &[&a.user.id])))
+}
+
 /// Mark notifications as read: one (`{"id": …}`) or, with no id, all of them.
 pub async fn mark_read(State(st): State<S>, a: Auth, body: Option<Json<Value>>) -> R<Value> {
     let id = body.as_ref().and_then(|b| b.get("id")).and_then(|v| v.as_str()).map(str::to_string);

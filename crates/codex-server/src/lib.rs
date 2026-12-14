@@ -221,6 +221,7 @@ pub fn router(state: S) -> Router {
         .route("/api/announcements/{id}", delete(hm::delete_announcement))
         .route("/api/notifications", get(hm::notifications))
         .route("/api/notifications/read", post(hm::mark_read))
+        .route("/api/favorites", get(hm::favorites))
         .route("/api/analytics", get(hm::analytics))
         .route("/api/unfurl", get(hm::unfurl))
         .route("/api/tasks", post(hm::create_task))

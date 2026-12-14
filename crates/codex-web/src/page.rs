@@ -220,6 +220,7 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
         spawn(async move {
             let _: serde_json::Value = api::post(&format!("/api/pages/{id}/star"), &json!({})).await?;
             reload.update(|r| *r += 1);
+            ctx().refresh_favorites();
             Ok(())
         });
     };
@@ -352,11 +353,29 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
             <div class="page-main">
                 {(!embed).then(|| view! {
                     <div class="page-topbar">
-                        <nav class="crumbs">
-                            {move || { let f = full(); view! {
-                                <a href=format!("#/space/{}", f.space.id)>{f.space.icon.clone()}" "{f.space.name.clone()}</a>
-                                {f.crumbs.iter().map(|cr| view! { <Icon name="chev-right" size=12/><a href=format!("#/page/{}", cr.id)>{cr.title.clone()}</a> }).collect_view()}
-                            } }}
+                        <nav class="crumbs" aria-label="Breadcrumb">
+                            {move || {
+                                let f = full();
+                                // Space › ancestors › this page; deep paths keep the first and the
+                                // last two ancestors, with the rest behind "…".
+                                let n = f.crumbs.len();
+                                let (head, hidden, tail): (Vec<Crumb>, Vec<Crumb>, Vec<Crumb>) = if n > 3 {
+                                    (f.crumbs[..1].to_vec(), f.crumbs[1..n - 2].to_vec(), f.crumbs[n - 2..].to_vec())
+                                } else {
+                                    (f.crumbs.clone(), vec![], vec![])
+                                };
+                                let link = |cr: Crumb| view! { <Icon name="chev-right" size=12/><a href=format!("#/page/{}", cr.id) title=cr.title.clone()>{cr.title.clone()}</a> };
+                                let hidden_titles = hidden.iter().map(|c| c.title.clone()).collect::<Vec<_>>().join(" › ");
+                                let first_hidden = hidden.first().map(|c| c.id.clone());
+                                view! {
+                                    <a href=format!("#/space/{}", f.space.id)>{f.space.icon.clone()}" "{f.space.name.clone()}</a>
+                                    {head.into_iter().map(link).collect_view()}
+                                    {first_hidden.map(|id| view! { <Icon name="chev-right" size=12/><a href=format!("#/page/{id}") title=hidden_titles>"…"</a> })}
+                                    {tail.into_iter().map(link).collect_view()}
+                                    <Icon name="chev-right" size=12/>
+                                    <span class="crumb-current" aria-current="page">{move || title.get()}</span>
+                                }
+                            }}
                         </nav>
                         <div class="grow"></div>
                         <Show when=move || !room.live.connected.get()>

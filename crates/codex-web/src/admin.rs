@@ -101,7 +101,7 @@ fn Users() -> impl IntoView {
             <button class="btn primary sm" on:click=move |_| inviting.set(true)><Icon name="plus" size=14/>"Add person"</button>
         </div>
         {move || temp.get().map(|(e, p)| view! {
-            <div class="callout success"><span>"✅"</span><div>"Account created for "<b>{e}</b>". Password: "<code>{p}</code>" — share it securely; they can change it in Settings."</div><button class="icon-btn" on:click=move |_| temp.set(None)><Icon name="x" size=14/></button></div>
+            <div class="callout success"><span>"✅"</span><div>"Temporary password for "<b>{e}</b>": "<code>{p}</code>" Share it privately; they can change it in Settings."</div><button class="icon-btn" aria-label="Dismiss" on:click=move |_| temp.set(None)><Icon name="x" size=14/></button></div>
         })}
         <Show when=move || inviting.get()>
             <div class="card row gap wrap">
@@ -118,7 +118,7 @@ fn Users() -> impl IntoView {
             </div>
         </Show>
         <table class="data-table">
-            <thead><tr><th>"Person"</th><th>"Role"</th><th>"Release ring"</th><th>"Last active"</th><th>"Source"</th><th>"Status"</th></tr></thead>
+            <thead><tr><th>"Person"</th><th>"Role"</th><th>"Release ring"</th><th>"Last active"</th><th>"Source"</th><th><span class="sr-only">"Actions"</span></th></tr></thead>
             <tbody>
                 {move || {
                     let f = q.get().to_lowercase();
@@ -142,7 +142,21 @@ fn Users() -> impl IntoView {
                                 </td>
                                 <td class="muted xs">{u.last_seen.filter(|t| *t > 0).map(ago).unwrap_or_else(|| "never".into())}</td>
                                 <td>{if u.provisioned { view! { <span class="chip xs">"SCIM / SSO"</span> }.into_any() } else { view! { <span class="muted xs">"Local"</span> }.into_any() }}</td>
-                                <td>
+                                <td class="nowrap">
+                                    {(!is_me && !u.provisioned && !disabled).then(|| {
+                                        let (rid, name) = (u.user.id.clone(), u.user.name.clone());
+                                        view! {
+                                            <button class="btn xs ghost" on:click=move |_| {
+                                                if !confirm(&format!("Give {name} a new temporary password? They'll be signed out everywhere.")) { return; }
+                                                let rid = rid.clone();
+                                                spawn(async move {
+                                                    let r: Value = api::post(&format!("/api/admin/users/{rid}/reset-password"), &json!({})).await?;
+                                                    temp.set(Some((r["email"].as_str().unwrap_or("").to_string(), r["temporary_password"].as_str().unwrap_or("").to_string())));
+                                                    Ok(())
+                                                });
+                                            }>"Reset password"</button>
+                                        }
+                                    })}
                                     {(!is_me).then(|| view! {
                                         <button class=if disabled { "btn xs" } else { "btn xs ghost danger" } on:click=move |_| update_user(id3.clone(), json!({ "disabled": !disabled }), list)>
                                             {if disabled { "Reactivate" } else { "Deactivate" }}

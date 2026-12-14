@@ -239,6 +239,7 @@ pub fn router(state: S) -> Router {
         // admin
         .route("/api/admin/users", get(ad::users).post(ad::create_user))
         .route("/api/admin/users/{id}", put(ad::update_user))
+        .route("/api/admin/users/{id}/reset-password", post(ad::reset_password))
         .route("/api/admin/settings", get(ad::get_settings).put(ad::put_settings))
         .route("/api/admin/audit", get(ad::audit_list))
         .route("/api/admin/audit/verify", get(ad::verify_audit))

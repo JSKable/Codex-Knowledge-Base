@@ -215,7 +215,7 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
         });
     };
 
-    let star = move |_| {
+    let star = move |_: ()| {
         let id = idv.get_value();
         spawn(async move {
             let _: serde_json::Value = api::post(&format!("/api/pages/{id}/star"), &json!({})).await?;
@@ -294,6 +294,59 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
 
     let is_doc = matches!(kind.as_str(), "page" | "live");
 
+    // Number of blocks that differ from the published version (added, changed or removed).
+    let unpublished_changes = move || {
+        page.with(|p| {
+            let Some(p) = p.as_ref() else { return 0 };
+            let Some(published) = p.published.as_ref() else { return 0 };
+            doc.blocks.with(|draft| {
+                let changed = draft
+                    .iter()
+                    .filter(|b| !published.iter().any(|x| x.id == b.id && x.text == b.text && x.kind == b.kind && x.props == b.props))
+                    .count();
+                let removed = published.iter().filter(|x| !draft.iter().any(|b| b.id == x.id)).count();
+                changed + removed
+            })
+        })
+    };
+
+    // Single-key shortcuts while reading (never while typing): E edit, C comments,
+    // H history, A analytics, S star, Shift+S share, Esc stop editing / close panel.
+    // Whiteboards have their own single-key tool shortcuts (S sticky, R rectangle…).
+    if !embed && kind != "whiteboard" {
+        let handle = window_event_listener(leptos::ev::keydown, move |ev| {
+            if ev.meta_key() || ev.ctrl_key() || ev.alt_key() || typing_in_field(&ev) || ev.default_prevented() {
+                return;
+            }
+            let k = ev.key();
+            let handled = match k.as_str() {
+                "e" | "E" if !ev.shift_key() && can_edit && kind_s.get_value() == "page" && !editing.get_untracked() => {
+                    editing.set(true);
+                    true
+                }
+                "c" | "C" => { toggle(Panel::Comments); true }
+                "h" | "H" if is_doc => { toggle(Panel::History); true }
+                "a" | "A" => { toggle(Panel::Analytics); true }
+                "s" if !ev.shift_key() => { star(()); true }
+                "S" => { share_open.set(true); true }
+                "Escape" => {
+                    if panel.get_untracked() != Panel::None {
+                        panel.set(Panel::None);
+                    } else if editing.get_untracked() && kind_s.get_value() == "page" {
+                        editing.set(false);
+                        reload.update(|r| *r += 1);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                ev.prevent_default();
+            }
+        });
+        on_cleanup(move || handle.remove());
+    }
+
     view! {
         <div class=format!("page-shell kind-{kind}") class:embed=embed class:with-panel=move || panel.get() != Panel::None>
             <div class="page-main">
@@ -306,27 +359,34 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                             } }}
                         </nav>
                         <div class="grow"></div>
-                        <span class="conn-dot" class:on=move || room.live.connected.get() title=move || if room.live.connected.get() { "Live — changes sync instantly" } else { "Reconnecting…" }></span>
+                        <Show when=move || !room.live.connected.get()>
+                            <span class="conn-warn" role="status"><span class="conn-dot"></span>"Reconnecting… edits will sync when you're back online"</span>
+                        </Show>
                         <PresenceStack peers=Signal::derive(move || room.live.others())/>
                         {move || {
                             let f = full();
                             let k = f.meta.kind.clone();
                             (k == "page" && f.can_edit).then(|| if editing.get() {
                                 view! {
-                                    <button class="btn ghost sm" on:click=move |_| { editing.set(false); reload.update(|r| *r += 1); }>"Done"</button>
-                                    <button class="btn primary sm" on:click=publish><Icon name="send"/>"Publish"</button>
+                                    <span class="save-state" title="Every edit is saved as you type. Publishing makes it the version readers see.">
+                                        {move || if room.live.connected.get() { "Draft saved" } else { "Saving when online…" }}
+                                    </span>
+                                    <button class="btn ghost sm" data-tip="Stop editing (Esc)" on:click=move |_| { editing.set(false); reload.update(|r| *r += 1); }>"Stop editing"</button>
+                                    <button class="btn primary sm" data-tip="Publish this draft for readers" on:click=publish><Icon name="send"/>
+                                        {move || match unpublished_changes() { 0 => "Publish".to_string(), 1 => "Publish 1 change".to_string(), n => format!("Publish {n} changes") }}
+                                    </button>
                                 }.into_any()
                             } else {
-                                view! { <button class="btn primary sm" on:click=move |_| editing.set(true)><Icon name="edit"/>"Edit"</button> }.into_any()
+                                view! { <button class="btn primary sm" data-tip="Edit (E)" on:click=move |_| editing.set(true)><Icon name="edit"/>"Edit"</button> }.into_any()
                             })
                         }}
-                        <button class="icon-btn" class:active=move || full().starred title="Star" on:click=star><Icon name="star"/></button>
-                        <button class="btn sm share-btn" title="Share" on:click=move |_| share_open.set(true)><Icon name="share"/><span class="btn-label">"Share"</span></button>
-                        <button class="icon-btn" class:active=move || panel.get() == Panel::Comments title="Comments" on:click=move |_| toggle(Panel::Comments)><Icon name="message"/></button>
-                        {is_doc.then(|| view! { <button class="icon-btn" class:active=move || panel.get() == Panel::History title="Version history" on:click=move |_| toggle(Panel::History)><Icon name="history"/></button> })}
-                        <button class="icon-btn" class:active=move || panel.get() == Panel::Analytics title="Analytics" on:click=move |_| toggle(Panel::Analytics)><Icon name="chart"/></button>
+                        <button class="icon-btn" class:active=move || full().starred data-tip=move || if full().starred { "Unstar (S)" } else { "Star (S)" } aria-label="Star" on:click=move |_| star(())><Icon name="star"/></button>
+                        <button class="btn sm share-btn" data-tip="Share (⇧S)" aria-label="Share" on:click=move |_| share_open.set(true)><Icon name="share"/><span class="btn-label">"Share"</span></button>
+                        <button class="icon-btn" class:active=move || panel.get() == Panel::Comments data-tip="Comments (C)" aria-label="Comments" on:click=move |_| toggle(Panel::Comments)><Icon name="message"/></button>
+                        {is_doc.then(|| view! { <button class="icon-btn" class:active=move || panel.get() == Panel::History data-tip="Version history (H)" aria-label="Version history" on:click=move |_| toggle(Panel::History)><Icon name="history"/></button> })}
+                        <button class="icon-btn" class:active=move || panel.get() == Panel::Analytics data-tip="Page analytics (A)" aria-label="Page analytics" on:click=move |_| toggle(Panel::Analytics)><Icon name="chart"/></button>
                         <div class="menu-wrap">
-                            <button class="icon-btn" title="More" on:click=move |_| more_open.update(|o| *o = !*o)><Icon name="more"/></button>
+                            <button class="icon-btn" data-tip="More actions" aria-label="More actions" on:click=move |_| more_open.update(|o| *o = !*o)><Icon name="more"/></button>
                             <Show when=move || more_open.get()>
                                 <MoreMenu page=page reload=reload close=Callback::new(move |_| more_open.set(false)) panel=panel recorder=recorder/>
                             </Show>
@@ -362,7 +422,11 @@ fn PageBody(initial: PageFull, page: RwSignal<Option<PageFull>>, reload: RwSigna
                         </div>
                     </div>
                     {body}
-                    {(is_doc && !embed).then(|| view! { <ChildPages/> })}
+                    {(is_doc && !embed).then(|| view! {
+                        <Show when=move || !doc.blocks.with(|b| b.iter().any(|b| b.kind == "macro" && b.props["macro"] == "children"))>
+                            <ChildPages/>
+                        </Show>
+                    })}
                 </div>
             </div>
             {move || match panel.get() {
@@ -528,6 +592,13 @@ fn MoreMenu(page: RwSignal<Option<PageFull>>, reload: RwSignal<u32>, close: Call
             {ctx().ai_enabled_untracked().then(|| view! { <button class="menu-item" on:click=summarize><Icon name="sparkles"/>"Summarize with AI"</button> })}
             <button class="menu-item" on:click=move |_| { close.run(()); panel.set(Panel::Tasks); }><Icon name="check"/>"Linked tasks"</button>
             <button class="menu-item" on:click=embed_link><Icon name="code"/>"Copy embed link"</button>
+            {(kind == "database").then(|| view! {
+                <button class="menu-item" title="For scripts: GET this URL with a personal API token (Settings → API tokens)" on:click=move |_| {
+                    close.run(());
+                    copy_text(&format!("{}/api/v1/databases/{}/rows", origin(), id.get_value()));
+                    ctx().ok("Read API URL copied. Call it with a personal API token as Bearer.");
+                }><Icon name="link"/>"Copy read API URL"</button>
+            })}
             {is_doc.then(|| view! { <button class="menu-item" on:click=export_md><Icon name="file"/>"Export as Markdown"</button> })}
             {can_edit.then(|| view! {
                 <button class="menu-item" on:click=move_to><Icon name="grid"/>"Move to space…"</button>

@@ -252,7 +252,7 @@ pub fn DatabaseView(page: PageFull, room: Room, #[prop(default = None)] open_row
                     _ => view! { <TableView db=db rows=rows sort=sort/> }.into_any(),
                 }
             }}
-            <p class="muted xs api-hint">"Read API: "<code>{format!("GET {}/api/v1/databases/{}/rows", origin(), id)}</code>" (Bearer API token)"</p>
+
         </div>
         <Show when=move || add_prop.get()>
             <AddProp db=db on_close=Callback::new(move |_| add_prop.set(false))/>
@@ -675,7 +675,9 @@ fn CardBody(data: DbData, row: DbRow, #[prop(optional, into)] skip: String) -> i
                 }
                 "checkbox" => view! { <span class="xs">{if v.as_bool().unwrap_or(false) { "☑ " } else { "☐ " }}{p.name.clone()}</span> }.into_any(),
                 "date" => view! { <span class="xs muted">"📅 "{v.as_str().unwrap_or("").to_string()}</span> }.into_any(),
-                "ai_summary" => view! { <div class="card-ai xs">"✨ "{v.as_str().unwrap_or("").to_string()}</div> }.into_any(),
+                // A summary of the row's own fields repeats the card: it lives in the table
+                // and the row drawer instead.
+                "ai_summary" => return None,
                 "relation" => view! { <span class="xs muted">{format!("↗ {} linked", v.as_array().map(|a| a.len()).unwrap_or(0))}</span> }.into_any(),
                 "text" => view! { <div class="xs muted clamp2">{v.as_str().unwrap_or("").to_string()}</div> }.into_any(),
                 _ => view! { <span class="xs muted">{format!("{}: {}", p.name, crate::blocks_view::value_str(v))}</span> }.into_any(),

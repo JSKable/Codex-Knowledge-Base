@@ -1,10 +1,11 @@
-use crate::{api, home::PageLink, icons::Icon, state::*};
+use crate::{api, icons::Icon, state::*};
 use codex_core::*;
 use leptos::prelude::*;
 
 #[component]
 pub fn SpaceView(id: String) -> impl IntoView {
     let c = ctx();
+    let sort = RwSignal::new("tree".to_string());
     let space = RwSignal::new(None::<Space>);
     let pages = RwSignal::new(Vec::<PageMeta>::new());
     let archived = RwSignal::new(Vec::<PageMeta>::new());
@@ -48,7 +49,9 @@ pub fn SpaceView(id: String) -> impl IntoView {
                             <div class="row gap sm muted">
                                 <span class="chip">{s.key.clone()}</span>
                                 <span class="chip"><Icon name="globe" size=12/>" "{s.region.to_uppercase()}" residency"</span>
-                                <span class="chip">"Your role: "{s.my_role.clone()}</span>
+                                <span class="chip" title="Your access to this space">{match s.my_role.as_str() {
+                                    "admin" => "You manage this space", "editor" => "You can edit", "commenter" => "You can comment", _ => "You can view",
+                                }}</span>
                             </div>
                         </div>
                         <Show when=can_edit>
@@ -85,14 +88,40 @@ pub fn SpaceView(id: String) -> impl IntoView {
                             </button>
                         }).collect_view()}
                     </div>
-                    <div class="card list-card">
+                    <div class="card list-card content-list">
+                        <div class="content-head muted xs">
+                            <span class="grow">"Name"</span>
+                            <select class="input xs" aria-label="Sort by" prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
+                                <option value="tree">"Sidebar order"</option>
+                                <option value="updated">"Recently updated"</option>
+                                <option value="title">"Title A–Z"</option>
+                            </select>
+                            <span class="col-who">"Last edited by"</span>
+                            <span class="col-when">"Updated"</span>
+                        </div>
                         {move || {
                             let f = filter.get();
-                            let list: Vec<PageMeta> = pages.get().into_iter().filter(|p| f == "all" || p.kind == f).collect();
-                            if list.is_empty() { return view! { <div class="empty">"No content yet."</div> }.into_any(); }
-                            list.into_iter().map(|p| {
-                                let meta = format!("{} · {}", kind_label(&p.kind), ago(p.updated_at));
-                                view! { <PageLink page=p meta=meta/> }
+                            let all = pages.get();
+                            let list: Vec<PageMeta> = all.iter().filter(|p| f == "all" || p.kind == f).cloned().collect();
+                            if list.is_empty() {
+                                return view! { <div class="empty">{if f == "all" { "Nothing here yet. Create a page, or import from Notion." } else { "Nothing of this type yet." }}</div> }.into_any();
+                            }
+                            // Sidebar order shows the nesting; the other sorts are flat lists.
+                            let rows: Vec<(PageMeta, usize)> = match sort.get().as_str() {
+                                "updated" => { let mut l = list; l.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)); l.into_iter().map(|p| (p, 0)).collect() }
+                                "title" => { let mut l = list; l.sort_by_key(|p| p.title.to_lowercase()); l.into_iter().map(|p| (p, 0)).collect() }
+                                _ => nested(&list),
+                            };
+                            rows.into_iter().map(|(p, depth)| {
+                                let who = c.user_name(&p.updated_by);
+                                view! {
+                                    <a class="content-row" href=format!("#/page/{}", p.id) style=format!("padding-left:{}px", 12 + depth * 22)>
+                                        <span class="page-icon">{page_icon(&p)}</span>
+                                        <span class="grow truncate">{p.title.clone()}<span class="muted xs kind-tag">{kind_label(&p.kind)}</span></span>
+                                        <span class="col-who muted xs truncate">{who}</span>
+                                        <span class="col-when muted xs" title=fmt_date(p.updated_at)>{ago(p.updated_at)}</span>
+                                    </a>
+                                }
                             }).collect_view().into_any()
                         }}
                     </div>
@@ -243,4 +272,30 @@ fn SpaceSettings(space: RwSignal<Option<Space>>, is_admin: Signal<bool>) -> impl
             </Show>
         </div>
     }
+}
+
+/// Pages in sidebar order with their depth, children right after their parent. Pages whose
+/// parent isn't in the list (filtered out) start at the top level.
+fn nested(list: &[PageMeta]) -> Vec<(PageMeta, usize)> {
+    use std::collections::HashMap;
+    let ids: std::collections::HashSet<&str> = list.iter().map(|p| p.id.as_str()).collect();
+    let mut kids: HashMap<Option<&str>, Vec<&PageMeta>> = HashMap::new();
+    for p in list {
+        let parent = p.parent_id.as_deref().filter(|x| ids.contains(x));
+        kids.entry(parent).or_default().push(p);
+    }
+    for v in kids.values_mut() {
+        v.sort_by(|a, b| a.pos.partial_cmp(&b.pos).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    let mut out = vec![];
+    fn walk<'a>(parent: Option<&'a str>, depth: usize, kids: &HashMap<Option<&'a str>, Vec<&'a PageMeta>>, out: &mut Vec<(PageMeta, usize)>) {
+        for p in kids.get(&parent).map(|v| v.as_slice()).unwrap_or(&[]) {
+            out.push(((*p).clone(), depth));
+            if depth < 12 {
+                walk(Some(p.id.as_str()), depth + 1, kids, out);
+            }
+        }
+    }
+    walk(None, 0, &kids, &mut out);
+    out
 }

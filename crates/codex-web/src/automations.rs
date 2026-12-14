@@ -25,7 +25,7 @@ pub const CONDITIONS: [(&str, &str); 7] = [
     ("text_contains", "Comment/label text contains"),
 ];
 pub const ACTIONS: [(&str, &str); 7] = [
-    ("notify", "Notify (author / admins / watchers / @handle)"),
+    ("notify", "Notify someone"),
     ("add_label", "Add label"),
     ("remove_label", "Remove label"),
     ("archive", "Archive page"),
@@ -33,6 +33,40 @@ pub const ACTIONS: [(&str, &str); 7] = [
     ("move", "Move to space (key)"),
     ("webhook", "Send webhook (URL)"),
 ];
+
+/// A rule's action as a short sentence ("Notify the author", "Add label #roadmap").
+fn describe_action(kind: &str, value: &str) -> String {
+    let v = value.trim();
+    match kind {
+        "notify" => match v {
+            "" | "author" | "owner" => "Notify the author".into(),
+            "admins" => "Notify admins".into(),
+            "watchers" => "Notify people who starred the page".into(),
+            h => format!("Notify @{}", h.trim_start_matches('@')),
+        },
+        "add_label" => format!("Add label #{v}"),
+        "remove_label" => format!("Remove label #{v}"),
+        "archive" => "Archive the page".into(),
+        "publish" => "Publish the page".into(),
+        "move" => format!("Move to space {v}"),
+        "webhook" => format!("Send a webhook to {}", v.split('/').nth(2).unwrap_or(v)),
+        other => format!("{} {v}", label_of(&ACTIONS, other)),
+    }
+}
+
+fn describe_condition(field: &str, value: &str) -> String {
+    let v = value.trim();
+    match field {
+        "space" => format!("in space {v}"),
+        "label" => format!("labeled #{v}"),
+        "title_contains" => format!("title contains “{v}”"),
+        "kind" => format!("is a {}", kind_label(v).to_lowercase()),
+        "status" => format!("status is {v}"),
+        "stale_days" => format!("not updated for {v} days"),
+        "text_contains" => format!("text contains “{v}”"),
+        other => format!("{} {v}", label_of(&CONDITIONS, other)),
+    }
+}
 
 fn label_of(list: &[(&str, &str)], k: &str) -> String {
     list.iter().find(|x| x.0 == k).map(|x| x.1.to_string()).unwrap_or_else(|| k.to_string())
@@ -106,7 +140,7 @@ pub fn Automations() -> impl IntoView {
                                         spawn(async move { let _: Rule = api::put(&format!("/api/rules/{}", t.id), &t).await?; rev.update(|x| *x += 1); Ok(()) });
                                     }/><span></span></label>
                                     <b class="grow">{rule.name.clone()}</b>
-                                    <span class="muted xs">{format!("Ran {} times{}", rule.run_count, if rule.last_run > 0 { format!(" · last {}", ago(rule.last_run)) } else { String::new() })}</span>
+                                    <span class="muted xs">{match rule.run_count { 0 => "Hasn't run yet".to_string(), 1 => format!("Ran once · {}", ago(rule.last_run)), n => format!("Ran {n} times · last {}", ago(rule.last_run)) }}</span>
                                     <button class="btn xs" on:click=move |_| {
                                         let id = id.clone();
                                         spawn(async move { let r: serde_json::Value = api::post(&format!("/api/rules/{id}/run"), &json!({})).await?; ctx().ok(format!("Rule ran: {} item(s) affected", r["affected"].as_i64().unwrap_or(0))); rev.update(|x| *x += 1); Ok(()) });
@@ -120,8 +154,8 @@ pub fn Automations() -> impl IntoView {
                                 </div>
                                 <div class="rule-flow">
                                     <span class="rule-step trigger"><Icon name="zap" size=12/>{label_of(&TRIGGERS, &rule.trigger)}</span>
-                                    {rule.conditions.iter().map(|c| view! { <span class="rule-step cond">{format!("{} {}", label_of(&CONDITIONS, &c.field), c.value)}</span> }).collect_view()}
-                                    {rule.actions.iter().map(|a| view! { <span class="rule-step act">{format!("→ {} {}", label_of(&ACTIONS, &a.kind), a.value)}</span> }).collect_view()}
+                                    {rule.conditions.iter().map(|c| view! { <span class="rule-step cond">{describe_condition(&c.field, &c.value)}</span> }).collect_view()}
+                                    {rule.actions.iter().map(|a| view! { <span class="rule-step act">{format!("→ {}", describe_action(&a.kind, &a.value))}</span> }).collect_view()}
                                 </div>
                                 {(!rule.source_text.is_empty()).then(|| view! { <div class="muted xs">"“"{rule.source_text.clone()}"”"</div> })}
                             </div>
@@ -133,6 +167,9 @@ pub fn Automations() -> impl IntoView {
             <table class="data-table">
                 <thead><tr><th>"When"</th><th>"Rule"</th><th class="num">"Affected"</th><th>"Status"</th><th>"Detail"</th></tr></thead>
                 <tbody>
+                    {move || runs.get().is_empty().then(|| view! {
+                        <tr><td colspan="5" class="muted empty-row">"No runs yet. Runs appear here when a rule's trigger fires, or when you use Run now."</td></tr>
+                    })}
                     {move || runs.get().into_iter().map(|r| view! {
                         <tr>
                             <td class="nowrap">{ago(r.at)}</td>
@@ -191,7 +228,9 @@ fn RuleEditor(rule: Rule, on_close: Callback<()>, on_saved: Callback<()>) -> imp
                     <select class="input sm" on:change=move |ev| r.update(|x| x.actions[i].kind = event_target_value(&ev))>
                         {ACTIONS.iter().map(|(k, l)| view! { <option value=*k selected=a.kind == *k>{*l}</option> }).collect_view()}
                     </select>
-                    <input class="input sm grow" prop:value=a.value.clone() on:change=move |ev| r.update(|x| x.actions[i].value = event_target_value(&ev))/>
+                    <input class="input sm grow" prop:value=a.value.clone()
+                        placeholder=match a.kind.as_str() { "notify" => "author, admins, watchers or @handle", "add_label" | "remove_label" => "label", "move" => "space key, e.g. ENG", "webhook" => "https://…", _ => "" }
+                        on:change=move |ev| r.update(|x| x.actions[i].value = event_target_value(&ev))/>
                     <button class="icon-btn" on:click=move |_| r.update(|x| { x.actions.remove(i); })><Icon name="x" size=14/></button>
                 </div>
             }).collect_view()}

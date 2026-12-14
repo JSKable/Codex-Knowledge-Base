@@ -67,13 +67,17 @@ pub fn HistoryPanel(page_id: String, can_edit: bool, on_restore: Callback<()>, o
                             view! {
                                 <div class="version" class:active=move || from.get() == n || to.get() == n>
                                     <div class="row gap">
+                                        {
+                                            let color = ctx().users.get_untracked().into_iter().find(|u| u.name == ver.created_by_name).map(|u| u.color).unwrap_or_else(|| "#888".into());
+                                            view! { <crate::shell::Avatar name=ver.created_by_name.clone() color=color size=22/> }
+                                        }
                                         <b>{format!("v{}", ver.version)}</b>
-                                        <span class="muted xs">{ago(ver.created_at)}</span>
+                                        <span class="muted xs" title=ago(ver.created_at)>{fmt_date(ver.created_at)}</span>
                                         <div class="grow"></div>
                                         <button class="link-btn xs" on:click=move |_| { from.set(n); to.set(0); }>"Compare to draft"</button>
                                         {can_edit.then(|| view! { <button class="link-btn xs" on:click=move |_| restore(n)>"Restore"</button> })}
                                     </div>
-                                    <div class="muted sm">{ver.created_by_name.clone()}{(!ver.message.is_empty()).then(|| format!(" — {}", ver.message))}</div>
+                                    <div class="muted sm version-msg">{ver.created_by_name.clone()}{if ver.message.is_empty() { String::new() } else { format!(" — {}", ver.message) }}</div>
                                 </div>
                             }
                         }).collect_view()}
@@ -94,20 +98,30 @@ pub fn HistoryPanel(page_id: String, can_edit: bool, on_restore: Callback<()>, o
         }}
         {move || diff.get().map(|d| view! {
             <div class="diff-summary">
-                <span class="chip ok">{format!("+{} added", d.added)}</span>
-                <span class="chip danger">{format!("−{} removed", d.removed)}</span>
-                <span class="chip warn">{format!("~{} changed", d.changed)}</span>
+                {(d.added + d.removed + d.changed == 0).then(|| view! { <span class="muted sm">"No differences."</span> })}
+                {(d.added > 0).then(|| view! { <span class="chip ok">{format!("+ {} added", d.added)}</span> })}
+                {(d.removed > 0).then(|| view! { <span class="chip danger">{format!("− {} removed", d.removed)}</span> })}
+                {(d.changed > 0).then(|| view! { <span class="chip warn">{format!("~ {} changed", d.changed)}</span> })}
             </div>
-            <div class="diff-grid">
+            <div class="diff-grid" class:hidden=d.added + d.removed + d.changed == 0 && d.title_from == d.title_to>
                 <div class="diff-col-head">{label(d.from)}</div>
                 <div class="diff-col-head">{label(d.to)}</div>
                 {(d.title_from != d.title_to).then(|| view! {
                     <div class="diff-cell del title">{d.title_from.clone()}</div>
                     <div class="diff-cell add title">{d.title_to.clone()}</div>
                 })}
-                {d.rows.into_iter().filter(|r| !only_changes.get() || r.op != "same").map(|r| view! {
-                    <div class=format!("diff-cell {} k-{}", r.op, r.kind)><Segs segs=r.left/></div>
-                    <div class=format!("diff-cell {} k-{}", r.op, r.kind)><Segs segs=r.right/></div>
+                // A block that exists on one side only leaves a gap on the other,
+                // rather than an empty coloured box.
+                {d.rows.into_iter().filter(|r| !only_changes.get() || r.op != "same").map(|r| {
+                    let (lcls, rcls) = match r.op.as_str() {
+                        "add" => ("diff-cell gap".to_string(), format!("diff-cell add k-{}", r.kind)),
+                        "del" => (format!("diff-cell del k-{}", r.kind), "diff-cell gap".to_string()),
+                        op => (format!("diff-cell {op} k-{}", r.kind), format!("diff-cell {op} k-{}", r.kind)),
+                    };
+                    view! {
+                        <div class=lcls><Segs segs=r.left/></div>
+                        <div class=rcls><Segs segs=r.right/></div>
+                    }
                 }).collect_view()}
             </div>
         })}

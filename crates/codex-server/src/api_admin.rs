@@ -80,6 +80,18 @@ pub struct UserUpdate {
     disabled: Option<bool>,
 }
 
+/// Give someone a new temporary password (they forgot theirs). Signs them out everywhere.
+pub async fn reset_password(State(st): State<S>, a: Auth, Path(id): Path<String>) -> R<Value> {
+    require_admin(&a)?;
+    let conn = st.db();
+    let email: String = conn.query_row("SELECT email FROM users WHERE id=?1", [&id], |r| r.get(0))?;
+    let pw = db::token()[..12].to_string();
+    conn.execute("UPDATE users SET password_hash=?2 WHERE id=?1", params![id, auth::hash_password(&pw)])?;
+    conn.execute("DELETE FROM sessions WHERE user_id=?1 AND kind='session'", [&id])?;
+    audit(&conn, &a.user.id, "user.password_reset", &email, "", &a.ip);
+    Ok(Json(json!({ "email": email, "temporary_password": pw })))
+}
+
 pub async fn update_user(State(st): State<S>, a: Auth, Path(id): Path<String>, Json(u): Json<UserUpdate>) -> R<User> {
     require_admin(&a)?;
     let conn = st.db();

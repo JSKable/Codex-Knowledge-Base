@@ -16,6 +16,7 @@ pub enum Route {
     Admin(String),
     Glossary,
     Settings,
+    Inbox,
     Share { token: String, page: Option<String> },
     Embed(String),
     Sso(String),
@@ -44,6 +45,7 @@ impl Route {
             ["admin", tab] => Route::Admin(tab.to_string()),
             ["glossary"] => Route::Glossary,
             ["settings"] => Route::Settings,
+            ["inbox"] => Route::Inbox,
             ["s", token] => Route::Share { token: token.to_string(), page: query_param(q, "page") },
             ["embed", id] => Route::Embed(id.to_string()),
             ["sso"] => Route::Sso(query_param(q, "token").unwrap_or_default()),
@@ -188,6 +190,18 @@ pub fn ago(at: i64) -> String {
     codex_core::text::fmt_ago(now_ms(), at)
 }
 
+/// "Dec 21" (with the year only when it isn't this year).
+pub fn short_day(at: i64) -> String {
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at as f64));
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"month".into(), &"short".into());
+    let _ = js_sys::Reflect::set(&opts, &"day".into(), &"numeric".into());
+    if d.get_full_year() != js_sys::Date::new_0().get_full_year() {
+        let _ = js_sys::Reflect::set(&opts, &"year".into(), &"numeric".into());
+    }
+    d.to_locale_date_string("en-US", &opts).as_string().unwrap_or_default()
+}
+
 pub fn fmt_date(at: i64) -> String {
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at as f64));
     let opts = js_sys::Object::new();
@@ -265,4 +279,14 @@ pub fn origin() -> String {
         return b;
     }
     web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default()
+}
+
+/// True when a key event comes from a text field or editable block, where single-key
+/// shortcuts must not fire.
+pub fn typing_in_field(ev: &web_sys::KeyboardEvent) -> bool {
+    use wasm_bindgen::JsCast;
+    let Some(el) = ev.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) else { return false };
+    let tag = el.tag_name().to_ascii_lowercase();
+    matches!(tag.as_str(), "input" | "textarea" | "select")
+        || el.closest("[contenteditable=true], [contenteditable=''], .modal, .popover").ok().flatten().is_some()
 }

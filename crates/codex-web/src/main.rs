@@ -15,6 +15,7 @@ mod history;
 mod home;
 mod icons;
 mod import;
+mod inbox;
 mod login;
 mod page;
 mod palette;

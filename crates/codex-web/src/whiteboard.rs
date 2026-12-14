@@ -410,7 +410,8 @@ pub fn Whiteboard(page: PageFull, room: Room) -> impl IntoView {
             return;
         }
         let minx = v.iter().filter(|e| e.kind != "arrow").map(|e| e.x).fold(f64::MAX, f64::min);
-        let miny = v.iter().filter(|e| e.kind != "arrow").map(|e| e.y).fold(f64::MAX, f64::min);
+        // frame titles are drawn above the frame
+        let miny = v.iter().filter(|e| e.kind != "arrow").map(|e| if e.kind == "frame" { e.y - 28.0 } else { e.y }).fold(f64::MAX, f64::min);
         let maxx = v.iter().filter(|e| e.kind != "arrow").map(|e| e.x + e.w).fold(f64::MIN, f64::max);
         let maxy = v.iter().filter(|e| e.kind != "arrow").map(|e| e.y + e.h).fold(f64::MIN, f64::max);
         if minx == f64::MAX {
@@ -418,10 +419,13 @@ pub fn Whiteboard(page: PageFull, room: Room) -> impl IntoView {
         }
         let rect = svg_ref.get_untracked().map(|s| s.get_bounding_client_rect());
         let (w, h) = rect.map(|r| (r.width(), r.height())).unwrap_or((800.0, 600.0));
-        let z = ((w - 80.0) / (maxx - minx).max(1.0)).min((h - 80.0) / (maxy - miny).max(1.0)).clamp(0.1, 1.5);
+        // Keep clear of the tool bar: on the left on wide screens, at the bottom on phones.
+        let (left, bottom) = if w > 760.0 { (76.0, 0.0) } else { (0.0, 72.0) };
+        let (aw, ah) = (w - left, h - bottom);
+        let z = ((aw - 80.0) / (maxx - minx).max(1.0)).min((ah - 80.0) / (maxy - miny).max(1.0)).clamp(0.1, 1.5);
         zoom.set(z);
-        vx.set((w - (maxx - minx) * z) / 2.0 - minx * z);
-        vy.set((h - (maxy - miny) * z) / 2.0 - miny * z);
+        vx.set(left + (aw - (maxx - minx) * z) / 2.0 - minx * z);
+        vy.set((ah - (maxy - miny) * z) / 2.0 - miny * z);
     };
     Effect::new(move |done: Option<bool>| {
         if done == Some(true) {

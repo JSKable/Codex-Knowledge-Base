@@ -108,34 +108,62 @@ fn pie(labels: &[String], values: &[f64], unit: &str) -> impl IntoView {
     view! { <svg viewBox="0 0 560 260" class="chart-svg">{slices}{legend}</svg> }
 }
 
-/// Small area chart for (date, value) series.
+/// Daily bars for a (YYYY-MM-DD, value) series, with the total and peak above in
+/// normal-size text. Series with fewer than three active days say so instead of
+/// drawing a flat line that looks broken.
 #[component]
 pub fn AreaChart(series: Vec<(String, i64)>, #[prop(optional)] color: Option<&'static str>) -> impl IntoView {
     let color = color.unwrap_or("#8b5cf6");
-    let (w, h) = (600.0, 160.0);
-    if series.is_empty() {
-        return view! { <div class="empty sm">"No data yet"</div> }.into_any();
+    let total: i64 = series.iter().map(|s| s.1).sum();
+    let active_days = series.iter().filter(|s| s.1 > 0).count();
+    if active_days < 3 {
+        return view! {
+            <div class="chart-empty">
+                <div class="chart-total">{total}</div>
+                <div class="muted sm">{if total == 0 { "Nothing yet in the last 30 days.".to_string() } else { format!("Not enough data for a trend yet (activity on {active_days} day{}).", if active_days == 1 { "" } else { "s" }) }}</div>
+            </div>
+        }
+        .into_any();
     }
-    let max = series.iter().map(|s| s.1).max().unwrap_or(1).max(1) as f64;
-    let n = (series.len().max(2) - 1) as f64;
-    let pts: Vec<(f64, f64)> = series.iter().enumerate().map(|(i, s)| (8.0 + (w - 16.0) * i as f64 / n, h - 22.0 - (h - 40.0) * s.1 as f64 / max)).collect();
-    let line = pts.iter().enumerate().map(|(i, (x, y))| format!("{}{x:.1},{y:.1}", if i == 0 { "M" } else { "L" })).collect::<String>();
-    let area = format!("{line} L{:.1},{} L{:.1},{} Z", pts.last().unwrap().0, h - 22.0, pts[0].0, h - 22.0);
-    let gid = format!("g{}", (js_sys::Math::random() * 1e6) as u32);
-    let first = series.first().map(|s| s.0.clone()).unwrap_or_default();
-    let last = series.last().map(|s| s.0.clone()).unwrap_or_default();
+    let max = series.iter().map(|s| s.1).max().unwrap_or(1).max(1);
+    let (w, h) = (600.0, 120.0);
+    let n = series.len() as f64;
+    let slot = w / n;
+    let bar = (slot * 0.7).max(2.0);
+    let bars = series
+        .iter()
+        .enumerate()
+        .map(|(i, (day, v))| {
+            let bh = if *v == 0 { 1.5 } else { (h - 4.0) * *v as f64 / max as f64 };
+            let x = i as f64 * slot + (slot - bar) / 2.0;
+            view! {
+                <rect x=x y=h - bh width=bar height=bh rx="2" fill=color opacity=if *v == 0 { "0.25" } else { "1" }>
+                    <title>{format!("{}: {v}", short_date(day))}</title>
+                </rect>
+            }
+        })
+        .collect_view();
+    let first = series.first().map(|s| short_date(&s.0)).unwrap_or_default();
+    let last = series.last().map(|s| short_date(&s.0)).unwrap_or_default();
     view! {
-        <svg viewBox=format!("0 0 {w} {h}") class="chart-svg area">
-            <defs><linearGradient id=gid.clone() x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color=color stop-opacity="0.45"/><stop offset="1" stop-color=color stop-opacity="0"/></linearGradient></defs>
-            <path d=area fill=format!("url(#{gid})")/>
-            <path d=line fill="none" stroke=color stroke-width="2.5" stroke-linejoin="round"/>
-            {pts.iter().zip(series.iter()).map(|((x, y), s)| view! { <circle cx=*x cy=*y r="3" fill=color><title>{format!("{}: {}", s.0, s.1)}</title></circle> }).collect_view()}
-            <text x="8" y=h - 4.0 class="axis">{first}</text>
-            <text x=w - 8.0 y=h - 4.0 text-anchor="end" class="axis">{last}</text>
-            <text x=w - 8.0 y="14" text-anchor="end" class="axis">{format!("peak {}", max as i64)}</text>
-        </svg>
+        <div class="daily-chart">
+            <div class="chart-head"><span class="chart-total">{total}</span><span class="muted xs">{format!("peak {max} on one day")}</span></div>
+            <svg viewBox=format!("0 0 {w} {h}") preserveAspectRatio="none" class="chart-svg bars" role="img"
+                aria-label=format!("{total} in total over {} days, at most {max} in one day", series.len())>{bars}</svg>
+            <div class="chart-axis muted xs"><span>{first}</span><span>{last}</span></div>
+        </div>
     }
     .into_any()
+}
+
+/// "2026-12-14" → "Dec 14".
+fn short_date(d: &str) -> String {
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let mut it = d.split('-');
+    match (it.next(), it.next().and_then(|m| m.parse::<usize>().ok()), it.next().and_then(|x| x.parse::<u32>().ok())) {
+        (Some(_), Some(m), Some(day)) if (1..=12).contains(&m) => format!("{} {day}", M[m - 1]),
+        _ => d.to_string(),
+    }
 }
 
 /// Vertical process flow: terminals (pills), processes (rects), decisions (diamonds).

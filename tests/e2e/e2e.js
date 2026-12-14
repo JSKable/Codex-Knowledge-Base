@@ -42,9 +42,9 @@ require('fs').mkdirSync(`${SP}/shots`, { recursive: true });
   await shot('07-slash');
   await page.keyboard.press('Escape');
   // comments panel
-  await page.click('button[title=Comments]');
+  await page.click('button[aria-label=Comments]');
   await shot('08-comments');
-  await page.click('button[title="Version history"]');
+  await page.click('button[aria-label="Version history"]');
   await page.waitForTimeout(800);
   await shot('09-history');
   await page.goto('http://localhost:8099/#/ai?q=How%20do%20we%20deploy%20to%20production%3F');

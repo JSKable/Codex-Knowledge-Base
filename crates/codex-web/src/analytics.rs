@@ -85,7 +85,7 @@ pub fn OrgAnalytics() -> impl IntoView {
                                 <div class="card">
                                     <div class="label-sm">"Spaces"</div>
                                     <table class="data-table">
-                                        <thead><tr><th>"Space"</th><th class="num">"Pages"</th><th class="num">"New"</th><th class="num">"Views"</th><th class="num">"Readers"</th><th class="num">"Comments"</th><th class="num">"Archived"</th></tr></thead>
+                                        <thead><tr><th>"Space"</th><th class="num">"Pages"</th><th class="num">"New"</th><th class="num">"Views"</th><th class="num">"Readers"</th><th class="num">"Comments"</th><th class="num" title="Archived in the last 30 days">"Archived"</th></tr></thead>
                                         <tbody>
                                             {s.spaces.into_iter().map(|sp| view! {
                                                 <tr>
@@ -95,7 +95,7 @@ pub fn OrgAnalytics() -> impl IntoView {
                                                     <td class="num">{sp.views_30d}</td>
                                                     <td class="num">{sp.unique_30d}</td>
                                                     <td class="num">{sp.comments_30d}</td>
-                                                    <td class="num">{format!("{} ({} total)", sp.archived_30d, sp.archived_total)}</td>
+                                                    <td class="num" title=format!("{} archived in the last 30 days, {} in total", sp.archived_30d, sp.archived_total)>{sp.archived_30d}</td>
                                                 </tr>
                                             }).collect_view()}
                                         </tbody>

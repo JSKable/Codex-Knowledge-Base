@@ -13,6 +13,7 @@ struct Item {
 #[component]
 pub fn Palette() -> impl IntoView {
     let c = ctx();
+    api::store_set("codex.tried.search", "1");
     let q = RwSignal::new(String::new());
     let hits = RwSignal::new(Vec::<SearchHit>::new());
     let sel = RwSignal::new(0usize);
@@ -158,13 +159,12 @@ pub fn SearchPage(q: String) -> impl IntoView {
                     <option value="">"All types"</option>
                     {["page", "live", "whiteboard", "database"].into_iter().map(|k| view! { <option value=k>{kind_label(k)}</option> }).collect_view()}
                 </select>
-                <div class="label-cloud">
-                    {move || labels.get().into_iter().take(16).map(|(l, n)| {
-                        let l2 = l.clone();
-                        let l3 = l.clone();
-                        view! { <button class="label" class:active=move || label.get() == l2 on:click=move |_| label.update(|x| *x = if *x == l3 { String::new() } else { l3.clone() })>"#"{l.clone()}<span class="muted xs">" "{n}</span></button> }
-                    }).collect_view()}
-                </div>
+                <Show when=move || !labels.get().is_empty()>
+                    <select class="input sm" aria-label="Label" prop:value=move || label.get() on:change=move |ev| label.set(event_target_value(&ev))>
+                        <option value="">"All labels"</option>
+                        {move || labels.get().into_iter().map(|(l, n)| view! { <option value=l.clone()>{format!("#{l} ({n})")}</option> }).collect_view()}
+                    </select>
+                </Show>
             </div>
             <div class="results">
                 {move || match hits.get() {
@@ -178,7 +178,7 @@ pub fn SearchPage(q: String) -> impl IntoView {
                                 <span class="chip xs">{h.space_name.clone()}</span>
                                 {(h.source != "page").then(|| view! { <span class="chip xs accent">{"match in "}{h.source.clone()}</span> })}
                             </div>
-                            <div class="muted sm">{h.snippet.clone()}</div>
+                            <div class="muted sm snippet">{highlight(&h.snippet, &query.get_untracked())}</div>
                             <div class="row gap">{h.labels.iter().map(|l| view! { <span class="label sm">"#"{l.clone()}</span> }).collect_view()}</div>
                         </a>
                     }).collect_view().into_any(),
@@ -186,4 +186,26 @@ pub fn SearchPage(q: String) -> impl IntoView {
             </div>
         </div>
     }
+}
+
+/// The text with every query word wrapped in <mark>, matched case-insensitively.
+pub fn highlight(text: &str, q: &str) -> AnyView {
+    let words: Vec<String> = q.split_whitespace().filter(|w| w.chars().count() > 1).map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return text.to_string().into_any();
+    }
+    let mut parts: Vec<AnyView> = vec![];
+    let mut rest = text;
+    loop {
+        let next = words.iter().filter_map(|w| codex_core::text::find_ignore_case(rest, w)).min_by_key(|m| m.0);
+        let Some((a, b)) = next else { break };
+        if b <= a {
+            break;
+        }
+        parts.push(rest[..a].to_string().into_any());
+        parts.push(view! { <mark>{rest[a..b].to_string()}</mark> }.into_any());
+        rest = &rest[b..];
+    }
+    parts.push(rest.to_string().into_any());
+    parts.into_iter().collect_view().into_any()
 }

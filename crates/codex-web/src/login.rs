@@ -23,6 +23,8 @@ pub fn Login() -> impl IntoView {
     );
     let server = RwSignal::new(api::base());
     let show_server = RwSignal::new(needs_server);
+    let show_pw = RwSignal::new(false);
+    let forgot = RwSignal::new(false);
 
     let submit = move || {
         if api::base().is_empty() && api::is_native_shell() {
@@ -96,10 +98,26 @@ pub fn Login() -> impl IntoView {
                     <label class="field"><span>"Work email"</span>
                         <input class="input" type="email" autocomplete="email" required prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) placeholder="you@company.com"/>
                     </label>
-                    <label class="field"><span>"Password"</span>
-                        <input class="input" type="password" required minlength="8" autocomplete=move || if mode.get() == "login" { "current-password" } else { "new-password" }
-                            prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) placeholder="At least 8 characters"/>
+                    <label class="field"><span class="row">"Password"<span class="grow"></span>
+                        <Show when=move || mode.get() == "login">
+                            <button type="button" class="link-btn xs" on:click=move |_| forgot.update(|f| *f = !*f)>"Forgot password?"</button>
+                        </Show></span>
+                        <div class="input-wrap">
+                            <input class="input" type=move || if show_pw.get() { "text" } else { "password" } required minlength="8" autocomplete=move || if mode.get() == "login" { "current-password" } else { "new-password" }
+                                prop:value=move || password.get() on:input=move |ev| password.set(event_target_value(&ev)) placeholder="At least 8 characters"/>
+                            <button type="button" class="input-action" aria-label=move || if show_pw.get() { "Hide password" } else { "Show password" }
+                                aria-pressed=move || show_pw.get().to_string() on:click=move |_| show_pw.update(|v| *v = !*v)>
+                                {move || if show_pw.get() { "Hide" } else { "Show" }}
+                            </button>
+                        </div>
                     </label>
+                    <Show when=move || forgot.get() && mode.get() == "login">
+                        <div class="callout info sm">{move || if c.info.get().sso_enabled {
+                            "Your workspace uses single sign-on: use Continue with SSO below, or reset your password with your company's identity provider."
+                        } else {
+                            "Ask your workspace administrator to reset it: they can set a new temporary password for you in Admin → People."
+                        }}</div>
+                    </Show>
                     {move || error.get().filter(|e| !e.is_empty()).map(|e| view! { <div class="form-error">{e}</div> })}
                     <button class="btn primary block lg" type="submit" disabled=move || busy.get()>
                         {move || if busy.get() { "Please wait…" } else if mode.get() == "login" { "Sign in" } else { "Create account" }}
@@ -118,7 +136,7 @@ pub fn Login() -> impl IntoView {
                         view! { <span>"Have an account? "<a href="javascript:void(0)" on:click=move |_| mode.set("login")>"Sign in"</a></span> }.into_any()
                     }}
                 </div>
-                <div class="server-config">
+                <div class="server-config" class:hidden=move || !api::is_native_shell() && server.get().is_empty() && !show_server.get()>
                     <button class="link-btn" on:click=move |_| show_server.update(|s| *s = !*s)><Icon name="globe" size=13/>" Server: "{move || { let b = server.get(); if !b.is_empty() { b } else if api::is_native_shell() { "not set".to_string() } else { "this site".to_string() } }}</button>
                     <Show when=move || show_server.get()>
                         <div class="row gap">

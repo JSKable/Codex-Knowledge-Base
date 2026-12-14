@@ -375,3 +375,39 @@ async fn break_glass_needs_a_reason_alerts_the_author_and_expires() {
     app.st.db().execute("UPDATE elevations SET expires_at=1", []).unwrap();
     assert!(!app.can_view(&admin2, &p).await);
 }
+
+#[tokio::test]
+async fn admins_can_reset_a_password_and_it_signs_the_person_out() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (alice, alice_id) = app.user(&admin, "alice@example.com", "member").await;
+    let (bob, bob_id) = app.user(&admin, "bob@example.com", "member").await;
+    let path = format!("/api/admin/users/{alice_id}/reset-password");
+    assert_eq!(app.post(&path, Some(&bob), json!({})).await.0, StatusCode::FORBIDDEN, "members can't reset passwords");
+    let (s, v) = app.post(&path, Some(&admin), json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let temp = v["temporary_password"].as_str().unwrap().to_string();
+    // old session gone, old password refused, new one works
+    assert_eq!(app.get("/api/me", Some(&alice)).await.0, StatusCode::UNAUTHORIZED);
+    assert_ne!(app.post("/api/auth/login", None, json!({"email": "alice@example.com", "password": "supersecret1"})).await.0, StatusCode::OK);
+    assert_eq!(app.post("/api/auth/login", None, json!({"email": "alice@example.com", "password": temp})).await.0, StatusCode::OK);
+    let _ = (bob_id, bob);
+}
+
+#[tokio::test]
+async fn notifications_can_be_marked_read_one_at_a_time() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (alice, _) = app.user(&admin, "alice@example.com", "member").await;
+    let (_, list) = app.get("/api/notifications", Some(&alice)).await;
+    let first = list[0]["id"].as_str().unwrap().to_string();
+    let unread = |l: &Value| l.as_array().unwrap().iter().filter(|n| n["read"] == false).count();
+    let before = unread(&list);
+    assert!(before >= 1);
+    app.post("/api/notifications/read", Some(&alice), json!({ "id": first })).await;
+    let (_, list) = app.get("/api/notifications", Some(&alice)).await;
+    assert_eq!(unread(&list), before - 1);
+    app.post("/api/notifications/read", Some(&alice), json!({})).await;
+    let (_, list) = app.get("/api/notifications", Some(&alice)).await;
+    assert_eq!(unread(&list), 0);
+}

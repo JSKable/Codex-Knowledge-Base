@@ -1,5 +1,11 @@
 const { chromium } = require('playwright');
-const SP = process.argv[2];
+// Two people at once: live-doc co-editing, whiteboard stickies and cursors, databases,
+// comments with mentions, public links, notifications, light theme.
+//   node tests/e2e/e2e2.js <out-dir>
+// Needs ada@example.com (admin, from e2e.js) and grace@example.com / supersecret2.
+const SP = process.argv[2] || '.';
+require('fs').mkdirSync(`${SP}/shots`, { recursive: true });
+const assert = require('assert');
 const B = 'http://localhost:8099/';
 async function login(browser, email, pw) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -41,6 +47,7 @@ async function login(browser, email, pw) {
   await a.waitForTimeout(1500);
   const seen = await g.evaluate(() => document.querySelector('.doc').innerText.includes('Realtime line typed by Ada'));
   console.log('grace sees ada typing:', seen);
+  assert.ok(seen, 'live doc: Grace should see what Ada types');
   await shot(g, '20-live-grace');
   // --- whiteboard
   await a.goto(B + '#/page/' + pages.wb); await g.goto(B + '#/page/' + pages.wb);
@@ -58,7 +65,10 @@ async function login(browser, email, pw) {
   await g.waitForTimeout(300);
   await shot(g, '21-wb-grace');
   const gText = await g.evaluate(() => document.querySelector('.wb-canvas').textContent.includes('New idea from Ada'));
-  console.log('grace sees new sticky:', gText, 'cursor:', !!(await g.$('.wb-cursor')));
+  const cursor = !!(await g.$('.wb-cursor'));
+  console.log('grace sees new sticky:', gText, 'cursor:', cursor);
+  assert.ok(gText, "whiteboard: Grace should see Ada's new sticky");
+  assert.ok(cursor, "whiteboard: Grace should see Ada's cursor");
   await shot(a, '22-wb-ada');
   // --- database
   await a.goto(B + '#/page/' + pages.db);
@@ -105,6 +115,10 @@ async function login(browser, email, pw) {
   await a.goto(B + '#/page/' + pages.wb); await a.reload();
   await a.waitForSelector('.wb-canvas');
   await shot(a, '30-wb-light');
-  console.log([...a.errors, ...g.errors].slice(0, 30).join('\n'));
+  const errors = [...a.errors, ...g.errors];
+  console.log(errors.slice(0, 30).join('\n'));
   await browser.close();
+  const fatal = errors.filter(e => /pageerror|panicked/.test(e));
+  if (fatal.length) { console.error('FAILED: page errors\n' + fatal.join('\n')); process.exit(1); }
+  console.log('e2e2: all passed');
 })().catch(e => { console.error('FAILED', e); process.exit(1); });

@@ -1,0 +1,377 @@
+//! Who can see what, tested through the real HTTP API (router, auth, handlers, SQLite):
+//! sign-up, space roles, guests, page restrictions, search and AI scope, public links and
+//! break-glass access.
+
+use axum::{
+    body::Body,
+    extract::ConnectInfo,
+    http::{Method, Request, StatusCode},
+    Router,
+};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use tower::ServiceExt;
+
+struct App {
+    router: Router,
+    st: codex_server::S,
+    _dir: TempDir,
+}
+
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl App {
+    fn new() -> App {
+        let dir = std::env::temp_dir().join(format!("codex-api-test-{}", codex_server::db::uid()));
+        let st = codex_server::build_state(codex_server::Config::for_tests(dir.clone())).unwrap();
+        App { router: codex_server::router(st.clone()), st, _dir: TempDir(dir) }
+    }
+
+    async fn call(&self, method: Method, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header("content-type", "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let mut req = req.body(body).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+    async fn get(&self, path: &str, t: Option<&str>) -> (StatusCode, Value) {
+        self.call(Method::GET, path, t, None).await
+    }
+    async fn post(&self, path: &str, t: Option<&str>, b: Value) -> (StatusCode, Value) {
+        self.call(Method::POST, path, t, Some(b)).await
+    }
+    async fn put(&self, path: &str, t: Option<&str>, b: Value) -> (StatusCode, Value) {
+        self.call(Method::PUT, path, t, Some(b)).await
+    }
+
+    /// First account: becomes the organization admin.
+    async fn admin(&self) -> (String, String) {
+        let (s, v) = self
+            .post("/api/auth/register", None, json!({"email": "admin@example.com", "name": "Ada Admin", "password": "supersecret1"}))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        (v["token"].as_str().unwrap().into(), v["user"]["id"].as_str().unwrap().into())
+    }
+
+    /// Another account, created by the admin, signed in. Returns (token, user id).
+    async fn user(&self, admin: &str, email: &str, role: &str) -> (String, String) {
+        let (s, v) = self
+            .post("/api/admin/users", Some(admin), json!({"email": email, "name": email, "password": "supersecret1", "role": role}))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["user"]["id"].as_str().unwrap().to_string();
+        let (s, v) = self.post("/api/auth/login", None, json!({"email": email, "password": "supersecret1"})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        (v["token"].as_str().unwrap().into(), id)
+    }
+
+    async fn space(&self, t: &str, name: &str) -> String {
+        let (s, v) = self.post("/api/spaces", Some(t), json!({"name": name})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["id"].as_str().unwrap().into()
+    }
+
+    async fn page(&self, t: &str, space: &str, parent: Option<&str>, title: &str) -> String {
+        let (s, v) = self
+            .post("/api/pages", Some(t), json!({"space_id": space, "parent_id": parent, "title": title, "kind": "page"}))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        // give it some body text, so search and AI have something to find
+        let block = json!({"id": format!("b{id}"), "page_id": id, "pos": 1.0, "kind": "p",
+            "text": format!("{title} body text with the codeword zanzibar"), "props": {}, "ts": 1, "updated_by": ""});
+        let (s, v) = self.post(&format!("/api/pages/{id}/blocks"), Some(t), json!({"upserts": [block]})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        id
+    }
+
+    async fn restrict(&self, t: &str, page: &str, people: &[(&str, bool)]) {
+        let list: Vec<Value> = people.iter().map(|(u, e)| json!({"user_id": u, "name": "", "can_edit": e})).collect();
+        let (s, v) = self.put(&format!("/api/pages/{page}/restrictions"), Some(t), json!(list)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    async fn can_view(&self, t: &str, page: &str) -> bool {
+        self.get(&format!("/api/pages/{page}"), Some(t)).await.0 == StatusCode::OK
+    }
+
+    async fn can_edit(&self, t: &str, page: &str) -> bool {
+        let block = json!({"id": format!("e{page}"), "page_id": page, "pos": 2.0, "kind": "p", "text": "edit", "props": {}, "ts": 2, "updated_by": ""});
+        self.post(&format!("/api/pages/{page}/blocks"), Some(t), json!({"upserts": [block]})).await.0 == StatusCode::OK
+    }
+
+    async fn search_ids(&self, t: &str, q: &str) -> Vec<String> {
+        let (s, v) = self.get(&format!("/api/search?q={q}"), Some(t)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v.as_array().unwrap().iter().map(|h| h["page_id"].as_str().unwrap().to_string()).collect()
+    }
+
+    async fn tree_ids(&self, t: &str, space: &str) -> Vec<String> {
+        let (_, v) = self.get(&format!("/api/spaces/{space}/tree"), Some(t)).await;
+        v.as_array().map(|a| a.iter().map(|p| p["id"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+    }
+
+    /// Change organization settings (the endpoint takes the whole settings object).
+    async fn settings(&self, admin: &str, change: Value) {
+        let (_, mut cur) = self.get("/api/admin/settings", Some(admin)).await;
+        for (k, v) in change.as_object().unwrap() {
+            cur[k] = v.clone();
+        }
+        let (s, v) = self.put("/api/admin/settings", Some(admin), cur).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    async fn share(&self, t: &str, page: &str, include_children: bool) -> String {
+        let (s, v) = self.post(&format!("/api/pages/{page}/shares"), Some(t), json!({"days": 7, "include_children": include_children})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["token"].as_str().unwrap().into()
+    }
+}
+
+#[tokio::test]
+async fn sign_up_closes_once_an_admin_exists() {
+    let app = App::new();
+    app.admin().await;
+    let (s, _) = app.post("/api/auth/register", None, json!({"email": "x@example.com", "name": "X", "password": "supersecret1"})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn requests_without_a_session_are_refused() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let sp = app.space(&admin, "Eng").await;
+    let p = app.page(&admin, &sp, None, "Secret plan").await;
+    assert_eq!(app.get(&format!("/api/pages/{p}"), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(app.get(&format!("/api/pages/{p}"), Some("not-a-token")).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn members_follow_the_space_role() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (member, member_id) = app.user(&admin, "m@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let p = app.page(&admin, &sp, None, "Runbook").await;
+
+    // spaces default to editor access for every member
+    assert!(app.can_view(&member, &p).await);
+    assert!(app.can_edit(&member, &p).await);
+
+    // viewer: read, not write
+    let (s, v) = app.put(&format!("/api/spaces/{sp}/members"), Some(&admin), json!({"user_id": member_id, "role": "viewer"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(app.can_view(&member, &p).await);
+    assert!(!app.can_edit(&member, &p).await);
+}
+
+#[tokio::test]
+async fn guests_only_see_spaces_they_are_invited_to() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    app.settings(&admin, json!({"guest_access_enabled": true})).await;
+    let (guest, guest_id) = app.user(&admin, "g@example.com", "guest").await;
+    let open = app.space(&admin, "Open").await;
+    let invited = app.space(&admin, "Partner").await;
+    let p_open = app.page(&admin, &open, None, "Internal").await;
+    let p_inv = app.page(&admin, &invited, None, "Shared with partner").await;
+
+    assert!(!app.can_view(&guest, &p_open).await, "guests get no default access");
+    let (s, _) = app.put(&format!("/api/spaces/{invited}/members"), Some(&admin), json!({"user_id": guest_id, "role": "viewer"})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(app.can_view(&guest, &p_inv).await);
+    assert!(!app.search_ids(&guest, "zanzibar").await.contains(&p_open));
+
+    // guests cannot widen access
+    assert_eq!(app.post("/api/spaces", Some(&guest), json!({"name": "Mine"})).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.post(&format!("/api/pages/{p_inv}/shares"), Some(&guest), json!({"days": 1})).await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn restricted_pages_are_hidden_everywhere() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (alice, alice_id) = app.user(&admin, "alice@example.com", "member").await;
+    let (bob, _) = app.user(&admin, "bob@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let secret = app.page(&admin, &sp, None, "Layoffs draft").await;
+    let child = app.page(&admin, &sp, Some(&secret), "Layoffs list").await;
+    let open = app.page(&admin, &sp, None, "Team handbook").await;
+
+    app.restrict(&admin, &secret, &[(&admin_id, true), (&alice_id, true)]).await;
+
+    // the page and everything under it
+    for p in [&secret, &child] {
+        assert!(app.can_view(&alice, p).await);
+        assert!(!app.can_view(&bob, p).await, "bob must not see {p}");
+        assert!(!app.can_edit(&bob, p).await);
+        assert_eq!(app.get(&format!("/api/pages/{p}/comments"), Some(&bob)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(app.get(&format!("/api/pages/{p}/versions"), Some(&bob)).await.0, StatusCode::FORBIDDEN);
+    }
+    assert!(app.can_view(&bob, &open).await);
+
+    // not in the sidebar tree, search or AI answers
+    let tree = app.tree_ids(&bob, &sp).await;
+    assert!(tree.contains(&open) && !tree.contains(&secret) && !tree.contains(&child), "{tree:?}");
+    let hits = app.search_ids(&bob, "zanzibar").await;
+    assert!(hits.contains(&open) && !hits.contains(&secret) && !hits.contains(&child), "{hits:?}");
+    assert!(app.search_ids(&alice, "zanzibar").await.contains(&secret));
+    let (s, v) = app.post("/api/ai", Some(&bob), json!({"op": "ask", "prompt": "What does zanzibar mean in the layoffs list?"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let sources: Vec<&str> = v["sources"].as_array().unwrap().iter().map(|x| x["page_id"].as_str().unwrap()).collect();
+    assert!(!sources.contains(&secret.as_str()) && !sources.contains(&child.as_str()), "{sources:?}");
+    assert!(!v["text"].as_str().unwrap_or("").contains("Layoffs"), "{}", v["text"]);
+
+    // nor through the read API with a personal API token
+    let (_, tok) = app.post("/api/tokens", Some(&bob), json!({"name": "script"})).await;
+    let api_token = tok["token"].as_str().unwrap();
+    assert_ne!(app.get(&format!("/api/v1/pages/{secret}"), Some(api_token)).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn view_only_restrictions_block_editing() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (alice, alice_id) = app.user(&admin, "alice@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let p = app.page(&admin, &sp, None, "Policy").await;
+    app.restrict(&admin, &p, &[(&admin_id, true), (&alice_id, false)]).await;
+    assert!(app.can_view(&alice, &p).await);
+    assert!(!app.can_edit(&alice, &p).await);
+    // and she cannot lift the restriction herself
+    let (s, _) = app.put(&format!("/api/pages/{p}/restrictions"), Some(&alice), json!([])).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn public_links_respect_scope_expiry_and_revocation() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let sp = app.space(&admin, "Docs").await;
+    let root = app.page(&admin, &sp, None, "Public guide").await;
+    let child = app.page(&admin, &sp, Some(&root), "Chapter one").await;
+    let other = app.page(&admin, &sp, None, "Internal notes").await;
+
+    // without children: the root only
+    let t = app.share(&admin, &root, false).await;
+    let (s, v) = app.get(&format!("/api/public/{t}"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["meta"]["title"], "Public guide");
+    assert!(v["children"].as_array().unwrap().is_empty());
+    assert_eq!(app.get(&format!("/api/public/{t}?page={child}"), None).await.0, StatusCode::FORBIDDEN);
+
+    // with children: descendants, but never pages outside the shared tree
+    let t2 = app.share(&admin, &root, true).await;
+    assert_eq!(app.get(&format!("/api/public/{t2}?page={child}"), None).await.0, StatusCode::OK);
+    assert_eq!(app.get(&format!("/api/public/{t2}?page={other}"), None).await.0, StatusCode::FORBIDDEN);
+
+    // revoked
+    let (s, _) = app.call(Method::DELETE, &format!("/api/share/{t2}"), Some(&admin), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(app.get(&format!("/api/public/{t2}"), None).await.0, StatusCode::OK);
+
+    // expired
+    app.st.db().execute("UPDATE share_links SET expires_at=1 WHERE token=?1", [&t]).unwrap();
+    assert_eq!(app.get(&format!("/api/public/{t}"), None).await.0, StatusCode::FORBIDDEN);
+
+    // unknown token
+    assert_ne!(app.get("/api/public/nope", None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn public_links_never_expose_restricted_child_pages() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let sp = app.space(&admin, "Docs").await;
+    let root = app.page(&admin, &sp, None, "Public guide").await;
+    let open_child = app.page(&admin, &sp, Some(&root), "Chapter one").await;
+    let secret_child = app.page(&admin, &sp, Some(&root), "Unreleased chapter").await;
+    let grandchild = app.page(&admin, &sp, Some(&secret_child), "Draft section").await;
+    let t = app.share(&admin, &root, true).await;
+    assert_eq!(app.get(&format!("/api/public/{t}?page={grandchild}"), None).await.0, StatusCode::OK);
+
+    // a child restricted after the link was made stays private, with everything under it
+    app.restrict(&admin, &secret_child, &[(&admin_id, true)]).await;
+    let (s, v) = app.get(&format!("/api/public/{t}"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let kids: Vec<&str> = v["children"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert!(kids.contains(&open_child.as_str()), "{kids:?}");
+    assert!(!kids.contains(&secret_child.as_str()), "restricted child listed publicly: {kids:?}");
+    assert_eq!(app.get(&format!("/api/public/{t}?page={secret_child}"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(app.get(&format!("/api/public/{t}?page={grandchild}"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(app.get(&format!("/api/public/{t}?page={open_child}"), None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn public_links_follow_the_admin_switch() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let sp = app.space(&admin, "Docs").await;
+    let p = app.page(&admin, &sp, None, "Guide").await;
+    let t = app.share(&admin, &p, false).await;
+    app.settings(&admin, json!({"public_links_enabled": false})).await;
+    assert_eq!(app.get(&format!("/api/public/{t}"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(app.post(&format!("/api/pages/{p}/shares"), Some(&admin), json!({"days": 1})).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn break_glass_needs_a_reason_alerts_the_author_and_expires() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    let (alice, alice_id) = app.user(&admin, "alice@example.com", "member").await;
+    let (bob, _) = app.user(&admin, "bob@example.com", "member").await;
+    let (admin2, _) = app.user(&admin, "admin2@example.com", "admin").await;
+    let sp = app.space(&admin, "HR").await;
+    let p = app.page(&alice, &sp, None, "Investigation notes").await;
+    app.restrict(&alice, &p, &[(&alice_id, true)]).await;
+
+    // even an organization admin is locked out of someone else's restricted page
+    assert!(!app.can_view(&admin2, &p).await);
+
+    // only admins, and only with a real justification
+    let ok_reason = json!({"justification": "Legal hold requested by counsel, ticket LEG-42"});
+    assert_eq!(app.post(&format!("/api/pages/{p}/elevate"), Some(&bob), ok_reason.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.post(&format!("/api/pages/{p}/elevate"), Some(&admin2), json!({"justification": "need it"})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!app.can_view(&admin2, &p).await);
+
+    let (s, v) = app.post(&format!("/api/pages/{p}/elevate"), Some(&admin2), ok_reason).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(app.can_view(&admin2, &p).await);
+    assert!(!app.can_view(&bob, &p).await, "elevation is personal");
+
+    // the author is alerted, with the justification
+    let (_, notes) = app.get("/api/notifications", Some(&alice)).await;
+    let alert = notes.as_array().unwrap().iter().find(|n| n["kind"] == "security").expect("author alerted");
+    assert!(alert["body"].as_str().unwrap().contains("LEG-42"), "{alert}");
+
+    // it is in the audit log
+    let (_, log) = app.get("/api/admin/audit", Some(&admin)).await;
+    assert!(log.as_array().unwrap().iter().any(|e| e["action"] == "breakglass.elevate" && e["target"] == p.as_str()));
+
+    // and it runs out
+    app.st.db().execute("UPDATE elevations SET expires_at=1", []).unwrap();
+    assert!(!app.can_view(&admin2, &p).await);
+}

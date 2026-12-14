@@ -158,11 +158,15 @@ Signing is not configured. Store releases (App Store, Play Store, notarized macO
 cargo test -p codex-core -p codex-server
 ```
 
-`tests/e2e/` holds the Playwright scripts used to drive the app end to end:
+Besides unit tests, this runs:
+- `crates/codex-server/tests/api_access.rs`: who can see what, through the real HTTP API: sign-up, space roles, guests, page restrictions (including in search, AI answers and the read API), public links (scope, expiry, revocation, restricted child pages) and break-glass access.
+- `crates/codex-server/tests/unicode_robustness.rs`: every text-processing function over awkward Unicode, so none can crash.
+
+`tests/e2e/` holds the Playwright scripts used to drive the app end to end. `tests/e2e/run.sh` starts servers and runs them all; CI runs it on every pull request:
 - `e2e.js`: registration, pages, comments, history, AI, admin.
 - `e2e2.js`: two users co-editing live docs and whiteboards, databases, sharing and public links.
 - `mobile.js`: phone layout: the sidebar drawer (swipes, scrim, Android Back button) and the Admin people list.
-- `load.js`: whiteboard load test.
+- `load.js`: whiteboard load test; fails if any of the 200 clients can't connect or drops, or if p99 edit latency is over 1 s.
 
 `tests/scale/` seeds a workspace the size of a large Notion import (16,431 pages) and measures how long the app freezes while loading, opening pages and editing titles.
 

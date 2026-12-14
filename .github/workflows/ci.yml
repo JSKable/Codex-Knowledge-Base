@@ -52,3 +52,34 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev
       - run: mkdir -p crates/codex-web/dist && echo '<!doctype html>' > crates/codex-web/dist/index.html
       - run: cargo check -p codex-desktop
+
+  e2e:
+    name: End-to-end + 200-user load test
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: codex-web-dist
+          path: crates/codex-web/dist
+      - run: cargo build --release -p codex-server
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright
+          npx playwright install --with-deps chromium
+      - run: tests/e2e/run.sh target/e2e
+      - name: Upload screenshots and server logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots
+          path: |
+            target/e2e/shots
+            target/e2e/*.log
+          if-no-files-found: ignore

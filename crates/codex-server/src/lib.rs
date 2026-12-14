@@ -58,8 +58,8 @@ impl Config {
         "claude-opus-5-5".into()
     }
 
-    /// A private server for unit tests, storing its data in `data_dir`.
-    #[cfg(test)]
+    /// A private server for tests (unit and integration), storing its data in `data_dir`:
+    /// no demo content, no AI key.
     pub fn for_tests(data_dir: PathBuf) -> Self {
         Config {
             data_dir,

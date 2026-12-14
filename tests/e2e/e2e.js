@@ -1,5 +1,10 @@
 const { chromium } = require('playwright');
-const SP = process.argv[2];
+// Single-user tour: sign up (first account = admin), space, search, page editing, slash
+// menu, comments, history, AI, audit, analytics, automations, portal.
+//   node tests/e2e/e2e.js <out-dir>     (screenshots go to <out-dir>/shots)
+// Start from a fresh data directory. Fails on any uncaught page error.
+const SP = process.argv[2] || '.';
+require('fs').mkdirSync(`${SP}/shots`, { recursive: true });
 (async () => {
   const browser = await chromium.launch();
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -59,4 +64,7 @@ const SP = process.argv[2];
   await shot('14-portal');
   console.log(errors.slice(0, 40).join('\n'));
   await browser.close();
+  const fatal = errors.filter(e => e.startsWith('[pageerror]') || /panicked/.test(e));
+  if (fatal.length) { console.error('FAILED: page errors\n' + fatal.join('\n')); process.exit(1); }
+  console.log('e2e: all passed');
 })().catch(e => { console.error('FAILED', e); process.exit(1); });

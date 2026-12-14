@@ -45,6 +45,9 @@ node tests/e2e/collaboration.js "$OUT"
 echo "== databases"
 node tests/e2e/databases.js "$OUT"
 
+echo "== whiteboards"
+node tests/e2e/whiteboards.js "$OUT"
+
 echo "== 200 people on one whiteboard"
 node tests/e2e/load.js "${LOAD_CLIENTS:-200}" "${LOAD_SECONDS:-15}"
 

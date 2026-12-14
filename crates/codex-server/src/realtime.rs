@@ -137,6 +137,10 @@ fn handle(st: &S, page_id: &str, cid: &str, user: &User, can_edit: bool, m: WsMs
             let emoji: String = emoji.chars().take(4).collect();
             send_all(&WsMsg::Burst { from: cid.into(), emoji, x, y }, cid);
         }
+        WsMsg::Laser { x, y, .. } if x.is_finite() && y.is_finite() => send_all(&WsMsg::Laser { from: cid.into(), x, y }, cid),
+        WsMsg::View { x, y, w, h, present, .. } if [x, y, w, h].iter().all(|v| v.is_finite()) => {
+            send_all(&WsMsg::View { from: cid.into(), x, y, w, h, present }, cid)
+        }
         WsMsg::Block { block, .. } if can_edit => {
             let res = {
                 let conn = st.db();

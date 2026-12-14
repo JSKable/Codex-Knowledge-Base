@@ -1370,3 +1370,48 @@ mark.comment-hl:hover { background: rgba(245, 158, 11, 0.38); }
 .view-options select.input { width: auto; }
 .tl-day { white-space: nowrap; }
 .kanban-col.collapsed .kanban-head .pill { max-height: 160px; overflow: hidden; }
+
+/* ---------------------------------------------------------------- whiteboard: selection, menus, minimap, laser, follow */
+.wb-canvas.tool-laser { cursor: crosshair; }
+.wb-el.locked { cursor: default; }
+.wb-marquee { fill: color-mix(in srgb, var(--accent) 10%, transparent); stroke: var(--accent); stroke-dasharray: 4 3; }
+.wb-guide { stroke: #ec4899; stroke-dasharray: 4 3; pointer-events: none; }
+.wb-multi { fill: none; stroke: var(--accent); pointer-events: none; }
+.wb-count { padding: 0 6px; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; }
+.wb-sep-v { width: 1px; align-self: stretch; background: var(--border); margin: 2px 4px; }
+.wb-zoom .icon-btn.active { color: var(--accent-text); background: var(--active); }
+.wb-menu, .wb-export, .wb-templates { position: absolute; z-index: 30; min-width: 220px; padding: 6px; border-radius: 12px; background: var(--surface); border: 1px solid var(--border-2); box-shadow: var(--shadow); display: flex; flex-direction: column; }
+.wb-export { right: 16px; bottom: 66px; }
+.wb-templates { left: 70px; top: 50%; transform: translateY(-50%); width: 300px; gap: 2px; }
+.wb-pop-title { font-size: 12px; font-weight: 650; color: var(--muted); padding: 4px 8px 6px; text-transform: uppercase; letter-spacing: 0.04em; }
+.wb-menu-item { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 7px 10px; border-radius: 8px; font-size: 13.5px; text-align: left; }
+.wb-menu-item:hover, .wb-menu-item:focus-visible { background: var(--hover); }
+.wb-menu-item.danger { color: var(--danger); }
+.wb-menu-item kbd, .wb-menu kbd { font-size: 11px; color: var(--muted); font-family: inherit; }
+.wb-menu-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+.wb-template { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 10px; text-align: left; }
+.wb-template:hover { background: var(--hover); }
+.wb-template > span:last-child { display: flex; flex-direction: column; gap: 1px; }
+.wb-template-thumb { width: 54px; height: 38px; border-radius: 6px; flex-shrink: 0; border: 1px solid var(--border); background: var(--surface-2); }
+.wb-template-thumb.t-retro { background: linear-gradient(90deg, #bbf7d0 0 32%, transparent 32% 34%, #fbcfe8 34% 66%, transparent 66% 68%, #bfdbfe 68%); }
+.wb-template-thumb.t-journey { background: repeating-linear-gradient(90deg, #e0e7ff 0 8px, transparent 8px 11px), linear-gradient(#fef9c3, #fce7f3); background-blend-mode: multiply; }
+.wb-template-thumb.t-matrix { background: conic-gradient(#e0e7ff 0 25%, #fce7f3 0 50%, #fef9c3 0 75%, #dcfce7 0); }
+.wb-template-thumb.t-flow { background: radial-gradient(circle at 18% 50%, #dcfce7 0 6px, transparent 7px), linear-gradient(#e0e7ff, #e0e7ff) 40% 50% / 14px 10px no-repeat, linear-gradient(45deg, transparent 40%, #fef9c3 40% 60%, transparent 60%) 75% 50% / 14px 14px no-repeat, var(--surface-2); }
+.wb-minimap { position: absolute; right: 16px; bottom: 66px; z-index: 9; border-radius: 10px; background: var(--surface); border: 1px solid var(--border-2); box-shadow: var(--shadow-sm); cursor: pointer; }
+.wb-minimap-view { fill: color-mix(in srgb, var(--accent) 12%, transparent); stroke: var(--accent); stroke-width: 1.5; }
+.wb-export ~ .wb-minimap { display: none; }
+.wb-laser-layer { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.wb-laser-trail { fill: none; stroke: #ef4444; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; opacity: 0.55; filter: drop-shadow(0 0 4px #ef4444); }
+.wb-laser-dot { fill: #ef4444; filter: drop-shadow(0 0 6px #ef4444); }
+.wb-peers { display: flex; align-items: center; gap: 8px; }
+.wb-peer-list { display: flex; }
+.wb-peer { width: 30px; height: 30px; border-radius: 50%; margin-left: -6px; background: var(--c); color: #fff; font-weight: 700; font-size: 13px; border: 2px solid var(--surface); }
+.wb-peer.on { box-shadow: 0 0 0 3px var(--c); }
+.wb-follow-bar { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 12; display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 14px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 13px; font-weight: 600; box-shadow: var(--shadow); }
+.wb-follow-bar.presenting { padding: 8px 14px; background: #ef4444; }
+.wb-wrap.following { box-shadow: inset 0 0 0 3px var(--accent); }
+@media (max-width: 860px) {
+  .wb-minimap { display: none; }
+  .wb-templates { left: 50%; top: auto; bottom: 130px; transform: translateX(-50%); }
+  .wb-export { bottom: 130px; }
+}

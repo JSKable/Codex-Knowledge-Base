@@ -29,6 +29,7 @@ mod state;
 mod swipe;
 mod tree_dnd;
 mod video;
+mod wb_extra;
 mod whiteboard;
 
 use codex_core::*;

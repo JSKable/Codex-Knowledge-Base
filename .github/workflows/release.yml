@@ -90,6 +90,15 @@ jobs:
           else
             echo "::notice::Auto-updates are off: set the TAURI_UPDATER_PUBKEY variable and TAURI_SIGNING_PRIVATE_KEY secret to turn them on."
           fi
+      # Attach to the release that started this run (or the one named by hand). Passing its
+      # id matters: given only a tag, tauri-action made a second, draft release for it.
+      - name: Find the release
+        id: rel
+        if: env.TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)" >> "$GITHUB_OUTPUT"
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -97,9 +106,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: crates/codex-desktop
-          tagName: ${{ env.TAG }}
-          releaseName: Codex ${{ env.TAG }}
-          releaseDraft: true
+          releaseId: ${{ steps.rel.outputs.id }}
           args: ${{ matrix.args }}
       - uses: actions/upload-artifact@v7
         with:

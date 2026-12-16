@@ -73,6 +73,14 @@ jobs:
         run: |
           npm install --no-save --no-package-lock playwright
           npx playwright install --with-deps chromium
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install the MCP Python SDK (for the connector test)
+        run: |
+          python -m venv .mcp-venv
+          .mcp-venv/bin/pip install -r tests/mcp/requirements.txt
+          echo "MCP_PYTHON=$PWD/.mcp-venv/bin/python" >> "$GITHUB_ENV"
       - run: tests/e2e/run.sh target/e2e
       - name: Upload screenshots and server logs
         if: always()

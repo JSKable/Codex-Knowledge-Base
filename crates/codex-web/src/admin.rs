@@ -332,6 +332,7 @@ fn Security() -> impl IntoView {
             let v5 = v.clone();
             let v6 = v.clone();
             let v7 = v.clone();
+            let v8 = v.clone();
             view! {
                 <div class="settings-grid">
                     <div class="card">
@@ -368,6 +369,12 @@ fn Security() -> impl IntoView {
                         <label class="toggle-row"><span class="grow">"Enable AI features"</span>
                             <label class="switch"><input type="checkbox" prop:checked=v.ai_enabled on:change=move |_| { let mut x = v7.clone(); x.ai_enabled = !x.ai_enabled; save.run(x); }/><span></span></label></label>
                         <AiFeedbackSummary/>
+                    </div>
+                    <div class="card">
+                        <h3><Icon name="zap"/>" AI connectors"</h3>
+                        <p class="muted sm">"Let people connect Claude and other AI assistants to Codex (Model Context Protocol at "<code>"/mcp"</code>"). An assistant acts as the person who connected it, with exactly their access. When off, connections stop working and no new ones can be made."</p>
+                        <label class="toggle-row"><span class="grow">"Allow AI connectors"</span>
+                            <label class="switch"><input type="checkbox" prop:checked=v.connectors_enabled on:change=move |_| { let mut x = v8.clone(); x.connectors_enabled = !x.connectors_enabled; save.run(x); }/><span></span></label></label>
                     </div>
                 </div>
             }

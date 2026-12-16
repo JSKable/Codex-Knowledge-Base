@@ -764,3 +764,191 @@ async fn template_previews_show_the_starting_blocks() {
     assert!(v.as_array().unwrap().iter().any(|b| b["text"] == "Agenda"), "{v}");
     assert_eq!(app.get("/api/templates/nope/preview", Some(&admin)).await.0, StatusCode::NOT_FOUND);
 }
+
+// ------------------------------------------------------------------ AI connectors (MCP)
+
+impl App {
+    /// POST a form; returns status, Location header and body.
+    async fn form(&self, path: &str, pairs: &[(&str, &str)]) -> (StatusCode, String, String) {
+        let body: String = pairs.iter().map(|(k, v)| format!("{k}={}", percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC))).collect::<Vec<_>>().join("&");
+        let mut req = Request::builder().method(Method::POST).uri(path).header("content-type", "application/x-www-form-urlencoded").body(Body::from(body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let loc = res.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, loc, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A JSON-RPC call to /mcp; returns status, WWW-Authenticate and body.
+    async fn mcp(&self, token: Option<&str>, msg: Value, extra: &[(&str, &str)]) -> (StatusCode, String, Value) {
+        let mut req = Request::builder().method(Method::POST).uri("/mcp").header("content-type", "application/json").header("accept", "application/json, text/event-stream");
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        let mut req = req.body(Body::from(msg.to_string())).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let www = res.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, www, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// Register a client, sign in as `email` and swap the code for tokens.
+    async fn connect(&self, email: &str, scope: &str) -> Value {
+        let (s, reg) = self.post("/oauth/register", None, json!({"client_name": "Claude", "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]})).await;
+        assert_eq!(s, StatusCode::CREATED, "{reg}");
+        let client = reg["client_id"].as_str().unwrap().to_string();
+        let verifier = "a-very-long-pkce-code-verifier-string-0123456789abcdefghij";
+        let challenge = codex_server::oauth::s256(verifier);
+        let q = [
+            ("response_type", "code"),
+            ("client_id", client.as_str()),
+            ("redirect_uri", "https://claude.ai/api/mcp/auth_callback"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", "xyz"),
+            ("scope", scope),
+            ("resource", "http://localhost/mcp"),
+        ];
+        let mut allow = q.to_vec();
+        allow.extend([("email", email), ("password", "supersecret1"), ("decision", "allow")]);
+        let (s, loc, body) = self.form("/oauth/authorize", &allow).await;
+        assert!(s.is_redirection(), "{s} {body}");
+        assert!(loc.starts_with("https://claude.ai/api/mcp/auth_callback?code=") && loc.contains("state=xyz"), "{loc}");
+        let code = loc.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        let (s, _, body) = self
+            .form("/oauth/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", "https://claude.ai/api/mcp/auth_callback"), ("client_id", &client), ("code_verifier", verifier), ("resource", "http://localhost/mcp")])
+            .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let mut v: Value = serde_json::from_str(&body).unwrap();
+        v["client_id"] = json!(client);
+        v
+    }
+}
+
+fn tool_text(v: &Value) -> String {
+    v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test]
+async fn connectors_discover_sign_in_and_respect_permissions() {
+    let app = App::new();
+    let (admin, admin_id) = app.admin().await;
+    let (_, _) = app.user(&admin, "bob@example.com", "member").await;
+    let sp = app.space(&admin, "Eng").await;
+    let open = app.page(&admin, &sp, None, "Team handbook").await;
+    let secret = app.page(&admin, &sp, None, "Secret plan").await;
+    app.restrict(&admin, &secret, &[(&admin_id, true)]).await;
+
+    // discovery
+    let (_, prm) = app.get("/.well-known/oauth-protected-resource", None).await;
+    assert_eq!(prm["resource"], "http://localhost/mcp");
+    let (_, asm) = app.get("/.well-known/oauth-authorization-server", None).await;
+    assert_eq!(asm["code_challenge_methods_supported"], json!(["S256"]));
+    assert!(asm["scopes_supported"].as_array().unwrap().iter().any(|s| s == "offline_access"));
+
+    // no token: 401 pointing at the metadata
+    let (s, www, _) = app.mcp(None, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(www.contains("resource_metadata=\"http://localhost/.well-known/oauth-protected-resource\""), "{www}");
+
+    let t = app.connect("bob@example.com", "codex:read codex:write offline_access").await;
+    let access = t["access_token"].as_str().unwrap();
+    let (s, _, init) = app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}), &[]).await;
+    assert_eq!(s, StatusCode::OK, "{init}");
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    // notifications are acknowledged with no body
+    assert_eq!(app.mcp(Some(access), json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), &[]).await.0, StatusCode::ACCEPTED);
+
+    // Bob's search and reads never include the restricted page
+    let (_, _, r) = app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "search", "arguments": {"query": "zanzibar"}}}), &[]).await;
+    let text = tool_text(&r);
+    assert!(text.contains(&open) && !text.contains(&secret), "{text}");
+    let (_, _, r) = app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_page", "arguments": {"page_id": secret}}}), &[]).await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    assert!(!tool_text(&r).contains("zanzibar"));
+    let (_, _, r) = app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "append_to_page", "arguments": {"page_id": secret, "content": "sneaky"}}}), &[]).await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+
+    // writes are recorded as Bob's
+    let (_, _, r) = app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "add_comment", "arguments": {"page_id": open, "text": "From Claude"}}}), &[]).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let (_, comments) = app.get(&format!("/api/pages/{open}/comments"), Some(&admin)).await;
+    assert_eq!(comments[0]["author_name"], "bob@example.com");
+
+    // the token is for /mcp only
+    assert_eq!(app.get("/api/spaces", Some(access)).await.0, StatusCode::UNAUTHORIZED);
+    // unknown methods and protocol versions
+    let (_, _, r) = app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 6, "method": "nope"}), &[]).await;
+    assert_eq!(r["error"]["code"], -32601);
+    assert_eq!(app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}), &[("mcp-protocol-version", "1999-01-01")]).await.0, StatusCode::BAD_REQUEST);
+    // browsers from other sites are refused
+    assert_eq!(app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 8, "method": "tools/list"}), &[("origin", "https://evil.example")]).await.0, StatusCode::FORBIDDEN);
+
+    // Bob sees the connection and can disconnect it
+    let (_, bob) = app.post("/api/auth/login", None, json!({"email": "bob@example.com", "password": "supersecret1"})).await;
+    let bob = bob["token"].as_str().unwrap();
+    let (_, list) = app.get("/api/me/connections", Some(bob)).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    let id = list[0]["id"].as_str().unwrap();
+    assert_eq!(app.call(Method::DELETE, &format!("/api/me/connections/{id}"), Some(bob), None).await.0, StatusCode::OK);
+    let (s, www, _) = app.mcp(Some(access), json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}), &[]).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(www.contains("invalid_token"), "{www}");
+}
+
+#[tokio::test]
+async fn connector_codes_and_scopes_are_strict() {
+    let app = App::new();
+    let (admin, _) = app.admin().await;
+    // read-only connections get no write tools
+    let t = app.connect("admin@example.com", "codex:read").await;
+    let (_, _, r) = app.mcp(t["access_token"].as_str(), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), &[]).await;
+    let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"search") && !names.contains(&"create_page"), "{names:?}");
+    let (_, _, r) = app.mcp(t["access_token"].as_str(), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_page", "arguments": {}}}), &[]).await;
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+
+    // registration only accepts https (or localhost) redirects
+    let (s, _) = app.post("/oauth/register", None, json!({"redirect_uris": ["http://evil.example/cb"]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // a wrong PKCE verifier, or a code used twice, gets nothing
+    let (_, reg) = app.post("/oauth/register", None, json!({"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]})).await;
+    let client = reg["client_id"].as_str().unwrap();
+    let challenge = codex_server::oauth::s256("right-verifier-right-verifier-right-verifier-0000");
+    let (_, loc, _) = app
+        .form("/oauth/authorize", &[("response_type", "code"), ("client_id", client), ("redirect_uri", "https://claude.ai/api/mcp/auth_callback"), ("code_challenge", &challenge), ("code_challenge_method", "S256"), ("email", "admin@example.com"), ("password", "supersecret1"), ("decision", "allow")])
+        .await;
+    let code = loc.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
+    let swap = |v: &'static str| {
+        let (code, client) = (code.clone(), client.to_string());
+        let app = &app;
+        async move { app.form("/oauth/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", "https://claude.ai/api/mcp/auth_callback"), ("client_id", &client), ("code_verifier", v)]).await.0 }
+    };
+    assert_eq!(swap("wrong-verifier-wrong-verifier-wrong-verifier-00000").await, StatusCode::BAD_REQUEST);
+    // the failed attempt used the code up
+    assert_eq!(swap("right-verifier-right-verifier-right-verifier-0000").await, StatusCode::BAD_REQUEST);
+    // a redirect the client didn't register is never sent a code
+    let (s, loc, _) = app
+        .form("/oauth/authorize", &[("response_type", "code"), ("client_id", client), ("redirect_uri", "https://evil.example/cb"), ("code_challenge", &challenge), ("code_challenge_method", "S256"), ("email", "admin@example.com"), ("password", "supersecret1"), ("decision", "allow")])
+        .await;
+    assert_eq!((s, loc.as_str()), (StatusCode::BAD_REQUEST, ""));
+
+    // personal API tokens work too (Claude's "API key" option)
+    let (_, tok) = app.post("/api/tokens", Some(&admin), json!({"name": "claude"})).await;
+    let (s, _, r) = app.mcp(tok["token"].as_str(), json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(r["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "create_page"));
+    // but a browser session token does not
+    assert_eq!(app.mcp(Some(&admin), json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}), &[]).await.0, StatusCode::UNAUTHORIZED);
+
+    // the admin switch turns it all off
+    app.settings(&admin, json!({"connectors_enabled": false})).await;
+    assert_eq!(app.mcp(tok["token"].as_str(), json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}), &[]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(app.post("/oauth/register", None, json!({"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]})).await.0, StatusCode::FORBIDDEN);
+}

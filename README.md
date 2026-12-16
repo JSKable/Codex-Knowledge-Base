@@ -115,7 +115,7 @@ For a single self-contained binary with the client baked in, build with
 | `CODEX_BIND` / `PORT` | `0.0.0.0:8080` | Listen address |
 | `CODEX_DATA_DIR` | `./data` | SQLite database and uploaded media |
 | `CODEX_WEB_DIR` | auto | Directory of the built web client |
-| `CODEX_PUBLIC_URL` | `http://localhost:<port>` | External URL, used for links and SSO redirects |
+| `CODEX_PUBLIC_URL` | `http://localhost:<port>` | External URL, used for links, SSO redirects and the AI connector (`<url>/mcp`) |
 | `ANTHROPIC_API_KEY` | unset | Enables Claude for AI features |
 | `CODEX_AI_MODEL` | built-in default | Override the Claude model |
 | `CODEX_TRUST_PROXY` | unset | Trust `X-Forwarded-For` (needed for the IP allowlist behind a proxy) |
@@ -125,6 +125,28 @@ For a single self-contained binary with the client baked in, build with
 | `CODEX_BACKUP_HOURS` | `24` | Hours between automatic database snapshots; `0` turns them off |
 | `CODEX_BACKUP_KEEP` | `14` | How many snapshots to keep |
 | `CODEX_NOTION_API_URL` | `https://api.notion.com/v1` | Notion API base for the Notion importer (for a proxy or a test mock) |
+
+### Connect Claude (and other AI assistants)
+
+Codex is a remote [MCP](https://modelcontextprotocol.io) server at `/mcp`. Add it to Claude as a custom connector and Claude can search, read and write your workspace **as you**: it sees only what you can see, and what it writes is recorded as yours.
+
+1. Make the server reachable from the internet at an https address on port 443. Set `CODEX_PUBLIC_URL` to it (behind a proxy, `CODEX_TRUST_PROXY=1` also works). If you use the IP allowlist, allow [Anthropic's IP ranges](https://platform.claude.com/docs/en/api/ip-addresses).
+2. In Claude, open **Settings → Connectors → Add custom connector** and paste `https://your-codex.example.com/mcp`. Codex shows the address to copy under **Settings → Connect to Claude**.
+3. Sign in when Claude opens Codex's approval page, then choose **Allow**. If you're already signed in to Codex in that browser, it's one click. People who sign in with SSO can paste a personal API token instead.
+
+Tools:
+- `search`, `get_page`, `list_spaces`, `list_pages`, `get_comments` and `ask` (when AI is on) read the workspace.
+- `create_page`, `append_to_page`, `add_comment` and `add_database_row` write to it.
+
+How it works:
+- **Transport:** Streamable HTTP with JSON responses.
+- **OAuth 2.1:** Codex is its own authorization server.
+  - Claude can identify itself by dynamic client registration or a client ID metadata document.
+  - Sign-in uses PKCE (S256).
+  - Access tokens last one hour and only work at `/mcp`.
+  - Refresh tokens rotate and last 30 days.
+- **API key instead:** in Claude, choose **API key** with `Authorization: Bearer` and paste a personal API token.
+- **Managing access:** people see and disconnect their connections under **Settings → Connected apps**. Admins can turn connectors off for everyone under **Admin → Security → AI connectors**. Approvals and disconnections are recorded in the audit log.
 
 ### Backups
 

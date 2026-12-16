@@ -28,6 +28,7 @@ pub fn load_settings(conn: &Connection) -> OrgSettings {
         public_link_max_days: get(conn, "public_link_max_days"),
         guest_access_enabled: get(conn, "guest_access_enabled"),
         ai_enabled: get(conn, "ai_enabled"),
+        connectors_enabled: db::get_setting(conn, "connectors_enabled").map(|v| v != "false").unwrap_or(true),
     }
 }
 
@@ -140,9 +141,13 @@ pub async fn put_settings(State(st): State<S>, a: Auth, Json(body): Json<Value>)
     // Clients built before a setting existed (e.g. an older mobile app) omit it; keep the
     // stored value instead of resetting it to the default.
     let omits_ai = body.get("ai_enabled").is_none();
+    let omits_connectors = body.get("connectors_enabled").is_none();
     let mut s: OrgSettings = serde_json::from_value(body).map_err(|e| bad(format!("Invalid settings: {e}")))?;
     if omits_ai {
         s.ai_enabled = old.ai_enabled;
+    }
+    if omits_connectors {
+        s.connectors_enabled = old.connectors_enabled;
     }
     if s.oidc_client_secret == "••••••••" {
         s.oidc_client_secret = old.oidc_client_secret.clone();
@@ -179,6 +184,7 @@ pub async fn put_settings(State(st): State<S>, a: Auth, Json(body): Json<Value>)
     put("public_link_max_days", json!(s.public_link_max_days.max(1)));
     put("guest_access_enabled", json!(s.guest_access_enabled));
     put("ai_enabled", json!(s.ai_enabled));
+    put("connectors_enabled", json!(s.connectors_enabled));
     // record what changed, without secrets
     let mut changed = vec![];
     if old.ip_allowlist != s.ip_allowlist {

@@ -51,6 +51,13 @@ node tests/e2e/whiteboards.js "$OUT"
 echo "== search and AI"
 node tests/e2e/search_ai.js "$OUT"
 
+echo "== Claude connector (MCP) with the official SDK"
+if [ -n "${MCP_PYTHON:-}" ]; then
+  "$MCP_PYTHON" tests/mcp/sdk_flow.py http://127.0.0.1:8099
+else
+  echo "skipped: set MCP_PYTHON to a Python with tests/mcp/requirements.txt installed"
+fi
+
 echo "== 200 people on one whiteboard"
 node tests/e2e/load.js "${LOAD_CLIENTS:-200}" "${LOAD_SECONDS:-15}"
 

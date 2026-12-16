@@ -14,6 +14,8 @@ pub mod automation;
 pub mod backup;
 pub mod import;
 pub mod mail;
+pub mod mcp;
+pub mod oauth;
 pub mod common;
 pub mod db;
 pub mod realtime;
@@ -271,7 +273,20 @@ pub fn router(state: S) -> Router {
         .route("/scim/v2/Users/{id}", get(scim::get_one).put(scim::replace).patch(scim::patch).delete(scim::remove))
         // realtime
         .route("/ws/{page_id}", get(realtime::ws_handler))
-        .route("/healthz", get(|| async { "ok" }));
+        .route("/healthz", get(|| async { "ok" }))
+        // AI connectors: MCP at /mcp, protected by Codex's own OAuth authorization server
+        .route("/mcp", post(mcp::handle).get(mcp::get_not_allowed).delete(mcp::get_not_allowed))
+        .route("/.well-known/oauth-protected-resource", get(oauth::protected_resource))
+        .route("/.well-known/oauth-protected-resource/mcp", get(oauth::protected_resource))
+        .route("/.well-known/oauth-authorization-server", get(oauth::authorization_server))
+        .route("/.well-known/openid-configuration", get(oauth::authorization_server))
+        .route("/oauth/register", post(oauth::register))
+        .route("/oauth/authorize", get(oauth::authorize_page).post(oauth::authorize_submit))
+        .route("/oauth/token", post(oauth::token))
+        .route("/oauth/revoke", post(oauth::revoke))
+        .route("/api/me/connections", get(oauth::my_connections))
+        .route("/api/me/connections/{id}", axum::routing::delete(oauth::disconnect))
+        .route("/api/me/connector", get(oauth::connector_info));
 
     let app = api.fallback(static_files).with_state(state.clone());
 

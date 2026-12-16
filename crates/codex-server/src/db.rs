@@ -178,7 +178,18 @@ pub fn json_col<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let had_samples: bool = conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sample_content'")?.exists([])?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sample_content (kind TEXT NOT NULL, id TEXT PRIMARY KEY);",
+        "CREATE TABLE IF NOT EXISTS sample_content (kind TEXT NOT NULL, id TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS oauth_clients (
+           id TEXT PRIMARY KEY, name TEXT NOT NULL, uri TEXT NOT NULL DEFAULT '', redirect_uris TEXT NOT NULL,
+           kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS oauth_codes (
+           code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, scope TEXT NOT NULL, resource TEXT NOT NULL, expires_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS oauth_tokens (
+           id TEXT PRIMARY KEY, access_hash TEXT NOT NULL UNIQUE, refresh_hash TEXT NOT NULL UNIQUE,
+           client_id TEXT NOT NULL, client_name TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+           scope TEXT NOT NULL, resource TEXT NOT NULL, access_expires INTEGER NOT NULL, refresh_expires INTEGER NOT NULL,
+           created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL DEFAULT 0);",
     )?;
     if !had_samples {
         // Workspaces seeded before this table existed: the demo spaces and pages are the

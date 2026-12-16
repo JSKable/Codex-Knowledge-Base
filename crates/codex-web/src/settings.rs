@@ -115,6 +115,7 @@ pub fn Settings() -> impl IntoView {
                 </div>
             </div>
             <NotificationPrefs/>
+            <ConnectClaude/>
             <div class="card">
                 <h3>"Server"</h3>
                 <p class="muted sm">{if native { "The desktop/mobile app includes a private built-in server. Point it at your team's hosted Codex to collaborate." } else { "This web app talks to the server it was loaded from. You can point it at another Codex server." }}</p>
@@ -240,5 +241,80 @@ pub fn apply_display_prefs() {
             Some("reduce") => { let _ = el.set_attribute("data-motion", "reduce"); }
             _ => { let _ = el.remove_attribute("data-motion"); }
         }
+    }
+}
+
+/// How to add Codex to Claude as a custom connector, and the assistants already connected.
+#[component]
+fn ConnectClaude() -> impl IntoView {
+    let info = RwSignal::new(None::<serde_json::Value>);
+    let list = RwSignal::new(Vec::<serde_json::Value>::new());
+    let load = move || {
+        leptos::task::spawn_local(async move {
+            if let Ok(v) = api::get::<serde_json::Value>("/api/me/connector").await {
+                let _ = info.try_set(Some(v));
+            }
+            if let Ok(v) = api::get::<Vec<serde_json::Value>>("/api/me/connections").await {
+                let _ = list.try_set(v);
+            }
+        });
+    };
+    load();
+    let disconnect = move |id: String, name: String| {
+        spawn(async move {
+            let _: serde_json::Value = api::del(&format!("/api/me/connections/{id}")).await?;
+            ctx().ok(format!("Disconnected {name}"));
+            load();
+            Ok(())
+        });
+    };
+    view! {
+        <div class="card" id="connectors">
+            <h3><Icon name="zap"/>" Connect to Claude"</h3>
+            {move || info.get().map(|v| {
+                let url = v["url"].as_str().unwrap_or("").to_string();
+                let url2 = url.clone();
+                let local = url.contains("://localhost") || url.contains("://127.0.0.1") || url.starts_with("http://");
+                if !v["enabled"].as_bool().unwrap_or(true) {
+                    return view! { <p class="muted sm">"Your administrator has turned off AI connectors."</p> }.into_any();
+                }
+                view! {
+                    <p class="muted sm">"Let Claude search, read and write your Codex pages, with your access. In Claude, open "<b>"Settings → Connectors → Add custom connector"</b>", paste this address and sign in when asked:"</p>
+                    <div class="row gap">
+                        <input class="input mono grow" readonly=true prop:value=url aria-label="Connector address"/>
+                        <button class="btn sm" on:click=move |_| { copy_text(&url2); ctx().ok("Address copied"); }>"Copy"</button>
+                    </div>
+                    {local.then(|| view! { <p class="callout warning sm"><span>"⚠️"</span><span>"Claude connects from the internet, so this server must be reachable at a public https address on port 443. Set CODEX_PUBLIC_URL to that address."</span></p> })}
+                    <p class="muted xs">"Prefer an API key? Choose “API key” in Claude and paste one of your API tokens (above) to send as Authorization: Bearer."</p>
+                }.into_any()
+            })}
+            <div class="label-sm">"Connected apps"</div>
+            {move || {
+                let l = list.get();
+                if l.is_empty() {
+                    return view! { <p class="muted sm">"Nothing connected yet."</p> }.into_any();
+                }
+                view! {
+                    <div class="list">
+                        {l.into_iter().map(|c| {
+                            let id = c["id"].as_str().unwrap_or("").to_string();
+                            let name = c["name"].as_str().unwrap_or("AI assistant").to_string();
+                            let n2 = name.clone();
+                            let write = c["scope"].as_str().unwrap_or("").contains("codex:write");
+                            let used = c["last_used_at"].as_i64().unwrap_or(0);
+                            view! {
+                                <div class="list-row">
+                                    <Icon name="zap" size=14/>
+                                    <b>{name.clone()}</b>
+                                    <span class="chip xs">{if write { "Read & write" } else { "Read only" }}</span>
+                                    <span class="grow muted xs">{format!("connected {}{}", ago(c["created_at"].as_i64().unwrap_or(0)), if used > 0 { format!(" · last used {}", ago(used)) } else { String::new() })}</span>
+                                    <button class="btn xs ghost danger" on:click=move |_| disconnect(id.clone(), n2.clone())>"Disconnect"</button>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                }.into_any()
+            }}
+        </div>
     }
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub mod markdown;
 pub mod outline;
 pub mod text;
 
@@ -709,6 +710,10 @@ pub struct OrgSettings {
     /// columns, natural-language automations). On unless an admin turns it off.
     #[serde(default = "ai_enabled_default")]
     pub ai_enabled: bool,
+    /// Whether AI assistants (Claude and other MCP clients) can connect at `/mcp`. On
+    /// unless an admin turns it off.
+    #[serde(default = "ai_enabled_default")]
+    pub connectors_enabled: bool,
 }
 
 fn ai_enabled_default() -> bool {

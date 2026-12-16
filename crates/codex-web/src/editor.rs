@@ -609,51 +609,7 @@ pub fn slash_filtered(filter: &str) -> Vec<&'static SlashItem> {
     slash_entries(filter).into_iter().map(|(_, s)| s).collect()
 }
 
-/// Convert "# Heading\n- item\n…" text into blocks.
-pub fn lines_to_blocks(text: &str) -> Vec<(String, String, serde_json::Value)> {
-    let mut out = vec![];
-    for line in text.lines() {
-        let l = line.trim_end();
-        if l.trim().is_empty() || l.trim_start().starts_with("```") {
-            continue;
-        }
-        let esc = |s: &str| {
-            let e = text::escape_html(s.trim());
-            // **bold** → <b>
-            let mut res = String::new();
-            for (i, part) in e.split("**").enumerate() {
-                if i % 2 == 1 {
-                    res.push_str(&format!("<b>{part}</b>"));
-                } else {
-                    res.push_str(part);
-                }
-            }
-            res
-        };
-        let t = l.trim_start();
-        let (kind, rest, props) = if let Some(r) = t.strip_prefix("### ") {
-            ("h3", r, json!({}))
-        } else if let Some(r) = t.strip_prefix("## ") {
-            ("h2", r, json!({}))
-        } else if let Some(r) = t.strip_prefix("# ") {
-            ("h1", r, json!({}))
-        } else if let Some(r) = t.strip_prefix("[ ] ").or_else(|| t.strip_prefix("- [ ] ")) {
-            ("todo", r, json!({"checked": false}))
-        } else if let Some(r) = t.strip_prefix("[x] ").or_else(|| t.strip_prefix("- [x] ")) {
-            ("todo", r, json!({"checked": true}))
-        } else if let Some(r) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("• ")) {
-            ("bullet", r, json!({}))
-        } else if let Some(r) = t.strip_prefix("> ") {
-            ("quote", r, json!({}))
-        } else if t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && t.contains(". ") && t.find(". ").unwrap() <= 3 {
-            ("numbered", &t[t.find(". ").unwrap() + 2..], json!({}))
-        } else {
-            ("p", t, json!({}))
-        };
-        out.push((kind.to_string(), esc(rest), props));
-    }
-    out
-}
+pub use codex_core::markdown::lines_to_blocks;
 
 pub fn insert_lines_after(ed: Ed, after: &str, text: &str) {
     let mut cur = after.to_string();
